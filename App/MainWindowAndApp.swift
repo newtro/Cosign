@@ -284,6 +284,10 @@ struct CosignRootView: View {
             UserPromptCardView(model: model, message: msg)
         case .interview(let exchange):
             InterviewExchangeCardView(model: model, exchange: exchange)
+        case .teamProposal(let proposal):
+            TeamProposalCardView(model: model, proposal: proposal)
+        case .specialistSummoned(let summon):
+            SpecialistSummonedCardView(model: model, summon: summon)
         case .roundBanner(let banner):
             RoundBannerView(banner: banner)
         case .turn(let turn):

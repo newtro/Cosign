@@ -59,6 +59,7 @@ public struct AppPreferences: Codable, Sendable {
     public var defaultMaxRebuttalRounds: Int
     public var defaultAllowWebSearch: Bool
     public var defaultMode: CouncilMode?
+    public var defaultTeamAssemblyMode: TeamAssemblyMode?
     public var defaultCLIToolsEnabled: Bool?
     public var defaultCompletenessReviewEnabled: Bool?
     public var defaultCompletenessReviewerID: UUID?
@@ -73,6 +74,7 @@ public struct AppPreferences: Codable, Sendable {
         defaultMaxRebuttalRounds: Int = 2,
         defaultAllowWebSearch: Bool = true,
         defaultMode: CouncilMode? = .debate,
+        defaultTeamAssemblyMode: TeamAssemblyMode? = .manual,
         defaultCLIToolsEnabled: Bool? = true,
         defaultCompletenessReviewEnabled: Bool? = true,
         defaultCompletenessReviewerID: UUID? = DefaultRoster.wardenID,
@@ -86,6 +88,7 @@ public struct AppPreferences: Codable, Sendable {
         self.defaultMaxRebuttalRounds = defaultMaxRebuttalRounds
         self.defaultAllowWebSearch = defaultAllowWebSearch
         self.defaultMode = defaultMode
+        self.defaultTeamAssemblyMode = defaultTeamAssemblyMode
         self.defaultCLIToolsEnabled = defaultCLIToolsEnabled
         self.defaultCompletenessReviewEnabled = defaultCompletenessReviewEnabled
         self.defaultCompletenessReviewerID = defaultCompletenessReviewerID

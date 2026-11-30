@@ -120,19 +120,46 @@ final class AppModel: ObservableObject {
         return sessions.first { $0.id == id }
     }
 
-    func persona(for id: UUID) -> Persona? {
-        personas.first { $0.id == id }
+    func persona(for id: UUID, in session: DebateSession? = nil) -> Persona? {
+        if let permanent = personas.first(where: { $0.id == id }) {
+            return permanent
+        }
+        if let targetSession = session ?? currentSession,
+           let ephemeral = targetSession.ephemeralPersonas.first(where: { $0.id == id }) {
+            return ephemeral
+        }
+        for s in sessions {
+            if let ephemeral = s.ephemeralPersonas.first(where: { $0.id == id }) {
+                return ephemeral
+            }
+        }
+        return nil
+    }
+
+    func isPersonaInPermanentRoster(_ id: UUID) -> Bool {
+        personas.contains { $0.id == id }
+    }
+
+    var availableModelCatalog: AvailableModelCatalog {
+        let ready = providerDiagnostics
+            .filter { $0.status == .ready }
+            .map(\.provider)
+        return AvailableModelCatalog(
+            readyProviders: ready.isEmpty ? [.claude, .codex, .agy] : ready,
+            modelsByProvider: modelCatalog
+        )
     }
 
     func activeModerator(for session: DebateSession) -> Persona {
-        if let hit = persona(for: session.moderatorID) { return hit }
+        if let hit = persona(for: session.moderatorID, in: session) { return hit }
         if let anyMod = personas.first(where: { $0.role == .moderator }) { return anyMod }
         return personas[0]
     }
 
     func activeDebaters(for session: DebateSession) -> [Persona] {
-        let resolved = session.debaterIDs.compactMap { persona(for: $0) }
+        let resolved = session.debaterIDs.compactMap { persona(for: $0, in: session) }
         if !resolved.isEmpty { return resolved }
+        if session.isCoordinatorLed { return [] }
         return Array(personas.filter { $0.role == .debater }.prefix(3))
     }
 
@@ -243,9 +270,11 @@ final class AppModel: ObservableObject {
 
     func applyPresetToCurrentSession(_ preset: PanelPreset) {
         preferences.activePresetID = preset.id
+        preferences.defaultTeamAssemblyMode = .manual
         let isTaskPreset = (preset.id == DefaultRoster.taskBuildCrewPresetID || preset.id == DefaultRoster.fullStackSquadPresetID)
         store.savePreferences(preferences)
         guard var session = currentSession, !session.stage.isBusy else { return }
+        session.teamAssemblyMode = .manual
         session.moderatorID = preset.moderatorID
         session.debaterIDs = preset.debaterIDs
         if session.entries.isEmpty {
@@ -258,10 +287,49 @@ final class AppModel: ObservableObject {
 
     func updateCurrentSessionLineup(moderatorID: UUID, debaterIDs: [UUID]) {
         guard var session = currentSession, !session.stage.isBusy else { return }
+        session.teamAssemblyMode = .manual
         session.moderatorID = moderatorID
         session.debaterIDs = debaterIDs
         session.updatedAt = Date()
         updateSessionInPlace(session)
+    }
+
+    func setCurrentSessionTeamAssemblyMode(_ mode: TeamAssemblyMode) {
+        preferences.defaultTeamAssemblyMode = mode
+        store.savePreferences(preferences)
+        guard var session = currentSession, !session.stage.isBusy else { return }
+        session.teamAssemblyMode = mode
+        if mode == .coordinatorLed {
+            if session.entries.isEmpty {
+                session.debaterIDs = []
+            }
+        } else if session.debaterIDs.isEmpty {
+            let preset = presets.first(where: { $0.id == preferences.activePresetID }) ?? presets.first
+            if let preset {
+                session.debaterIDs = preset.debaterIDs.filter { $0 != session.moderatorID }
+            }
+            if session.debaterIDs.isEmpty {
+                session.debaterIDs = Array(personas.filter { $0.role == .debater && $0.id != session.moderatorID }.prefix(3).map(\.id))
+            }
+        }
+        session.updatedAt = Date()
+        updateSessionInPlace(session)
+    }
+
+    func setCurrentSessionCoordinator(_ personaID: UUID) {
+        guard var session = currentSession, !session.stage.isBusy else { return }
+        session.moderatorID = personaID
+        session.debaterIDs.removeAll { $0 == personaID }
+        session.updatedAt = Date()
+        updateSessionInPlace(session)
+    }
+
+    func saveEphemeralPersonaToRoster(_ ephemeral: Persona) {
+        guard !isPersonaInPermanentRoster(ephemeral.id) else { return }
+        var permanent = ephemeral
+        permanent.isSessionEphemeral = nil
+        permanent.isBuiltIn = false
+        upsertPersona(permanent)
     }
 
     func setCurrentSessionWebSearch(_ allowed: Bool) {
@@ -607,6 +675,7 @@ final class AppModel: ObservableObject {
         let moderator = activeModerator(for: session)
         let debaters = activeDebaters(for: session)
         let roster = personas
+        let catalog = availableModelCatalog
         let labels = allModelLabelsByID
         let orKey = KeychainHelper.read(account: "openrouter")
         let inbox = acquireSteeringInbox(for: session.id)
@@ -626,6 +695,7 @@ final class AppModel: ObservableObject {
                     moderator: moderator,
                     debaters: debaters,
                     allPersonas: roster,
+                    modelCatalog: catalog,
                     modelLabels: labels,
                     openRouterKey: orKey,
                     skipInterview: skipInterview,
@@ -657,6 +727,7 @@ final class AppModel: ObservableObject {
         let moderator = activeModerator(for: session)
         let debaters = activeDebaters(for: session)
         let roster = personas
+        let catalog = availableModelCatalog
         let labels = allModelLabelsByID
         let orKey = KeychainHelper.read(account: "openrouter")
         let inbox = acquireSteeringInbox(for: session.id)
@@ -677,7 +748,105 @@ final class AppModel: ObservableObject {
                     moderator: moderator,
                     debaters: debaters,
                     allPersonas: roster,
+                    modelCatalog: catalog,
                     modelLabels: labels,
+                    openRouterKey: orKey,
+                    steeringInbox: inbox
+                ) { [weak self] event in
+                    await self?.handleOrchestratorEvent(event)
+                }
+                self.updateSessionInPlace(finalSession)
+                self.activeThinkerIDs = []
+            } catch is CancellationError {
+                self.markSessionStopped(session.id)
+            } catch let err as ModelRunnerError {
+                if case .cancelled = err {
+                    self.markSessionStopped(session.id)
+                } else {
+                    self.recordError(err.localizedDescription, on: session.id)
+                }
+            } catch {
+                self.recordError(error.localizedDescription, on: session.id)
+            }
+        }
+    }
+
+    func approveTeamProposal(proposalID: UUID, members: [TeamProposalMember]) {
+        guard let session = currentSession, !session.stage.isBusy else { return }
+        lastErrorBanner = nil
+        voiceEngine.stopAll()
+
+        let moderator = activeModerator(for: session)
+        let roster = personas
+        let catalog = availableModelCatalog
+        let labels = allModelLabelsByID
+        let orKey = KeychainHelper.read(account: "openrouter")
+        let inbox = acquireSteeringInbox(for: session.id)
+
+        activeRunTask?.cancel()
+        activeRunSessionID = session.id
+        activeRunTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.releaseSteeringInboxIfCurrent(inbox, for: session.id)
+            }
+            do {
+                let finalSession = try await self.orchestrator.approveTeamProposal(
+                    proposalID: proposalID,
+                    approvedMembers: members,
+                    into: session,
+                    moderator: moderator,
+                    allPersonas: roster,
+                    modelCatalog: catalog,
+                    modelLabels: labels,
+                    openRouterKey: orKey,
+                    steeringInbox: inbox
+                ) { [weak self] event in
+                    await self?.handleOrchestratorEvent(event)
+                }
+                self.updateSessionInPlace(finalSession)
+                self.activeThinkerIDs = []
+            } catch is CancellationError {
+                self.markSessionStopped(session.id)
+            } catch let err as ModelRunnerError {
+                if case .cancelled = err {
+                    self.markSessionStopped(session.id)
+                } else {
+                    self.recordError(err.localizedDescription, on: session.id)
+                }
+            } catch {
+                self.recordError(error.localizedDescription, on: session.id)
+            }
+        }
+    }
+
+    func reviseTeamProposal(proposalID: UUID, revisionNote: String) {
+        let trimmed = revisionNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let session = currentSession, !session.stage.isBusy else { return }
+        lastErrorBanner = nil
+        voiceEngine.stopAll()
+
+        let moderator = activeModerator(for: session)
+        let roster = personas
+        let catalog = availableModelCatalog
+        let orKey = KeychainHelper.read(account: "openrouter")
+        let inbox = acquireSteeringInbox(for: session.id)
+
+        activeRunTask?.cancel()
+        activeRunSessionID = session.id
+        activeRunTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.releaseSteeringInboxIfCurrent(inbox, for: session.id)
+            }
+            do {
+                let finalSession = try await self.orchestrator.reviseTeamProposal(
+                    proposalID: proposalID,
+                    revisionNote: trimmed,
+                    into: session,
+                    moderator: moderator,
+                    allPersonas: roster,
+                    modelCatalog: catalog,
                     openRouterKey: orKey,
                     steeringInbox: inbox
                 ) { [weak self] event in
@@ -707,6 +876,7 @@ final class AppModel: ObservableObject {
         let moderator = activeModerator(for: session)
         let debaters = activeDebaters(for: session)
         let roster = personas
+        let catalog = availableModelCatalog
         let labels = allModelLabelsByID
         let orKey = KeychainHelper.read(account: "openrouter")
         let inbox = acquireSteeringInbox(for: session.id)
@@ -724,6 +894,7 @@ final class AppModel: ObservableObject {
                     moderator: moderator,
                     debaters: debaters,
                     allPersonas: roster,
+                    modelCatalog: catalog,
                     modelLabels: labels,
                     openRouterKey: orKey,
                     steeringInbox: inbox
@@ -1063,8 +1234,10 @@ final class AppModel: ObservableObject {
         let modID = preset?.moderatorID
             ?? personas.first(where: { $0.role == .moderator })?.id
             ?? DefaultRoster.veraID
-        let debIDs = preset?.debaterIDs
-            ?? Array(personas.filter { $0.role == .debater }.prefix(3).map(\.id))
+        let assemblyMode = prefs.defaultTeamAssemblyMode ?? .manual
+        let debIDs = assemblyMode == .coordinatorLed
+            ? []
+            : (preset?.debaterIDs ?? Array(personas.filter { $0.role == .debater }.prefix(3).map(\.id)))
 
         return DebateSession(
             moderatorID: modID,
@@ -1072,6 +1245,7 @@ final class AppModel: ObservableObject {
             maxRebuttalRounds: prefs.defaultMaxRebuttalRounds,
             allowWebSearch: prefs.defaultAllowWebSearch,
             mode: prefs.defaultMode ?? .debate,
+            teamAssemblyMode: assemblyMode,
             completenessReviewEnabled: prefs.defaultCompletenessReviewEnabled ?? true,
             completenessReviewerID: prefs.defaultCompletenessReviewerID ?? DefaultRoster.wardenID,
             cliToolsEnabled: prefs.defaultCLIToolsEnabled ?? true,

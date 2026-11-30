@@ -59,6 +59,7 @@ public final class DebateOrchestrator: Sendable {
         moderator: Persona,
         debaters: [Persona],
         allPersonas: [Persona] = [],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
         modelLabels: [String: String] = [:],
         openRouterKey: String? = nil,
         skipInterview: Bool = false,
@@ -211,12 +212,27 @@ public final class DebateOrchestrator: Sendable {
             }
         }
 
+        // Coordinator-Led Dynamic Team Assembly (up-front before Debate or Build starts, pauses for user approval)
+        if session.isCoordinatorLed && !hadPriorVerdict && !hasApprovedTeamProposal(in: session) {
+            return try await runTeamAssemblyProposal(
+                into: session,
+                coordinator: moderator,
+                allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
+                openRouterKey: openRouterKey,
+                revisionNote: nil,
+                steeringInbox: steeringInbox,
+                onEvent: onEvent
+            )
+        }
+
         if session.activeMode == .build {
             return try await runBuildSessionToCompletion(
                 session: session,
                 moderator: moderator,
                 debaters: debaters,
                 allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
                 modelLabels: modelLabels,
                 openRouterKey: openRouterKey,
                 isIncrementalFollowUp: hadPriorVerdict,
@@ -230,6 +246,7 @@ public final class DebateOrchestrator: Sendable {
             moderator: moderator,
             debaters: debaters,
             allPersonas: allPersonas,
+            modelCatalog: modelCatalog,
             modelLabels: modelLabels,
             openRouterKey: openRouterKey,
             isFollowUpRound: hadPriorVerdict,
@@ -246,6 +263,7 @@ public final class DebateOrchestrator: Sendable {
         moderator: Persona,
         debaters: [Persona],
         allPersonas: [Persona] = [],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
         modelLabels: [String: String] = [:],
         openRouterKey: String? = nil,
         steeringInbox: SteeringInbox? = nil,
@@ -264,12 +282,27 @@ public final class DebateOrchestrator: Sendable {
         session.updatedAt = Date()
         await onEvent(.sessionUpdated(session))
 
+        // In Coordinator-Led mode, assemble the team right after Intake Interview answers arrive!
+        if session.isCoordinatorLed && !hasApprovedTeamProposal(in: session) {
+            return try await runTeamAssemblyProposal(
+                into: session,
+                coordinator: moderator,
+                allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
+                openRouterKey: openRouterKey,
+                revisionNote: nil,
+                steeringInbox: steeringInbox,
+                onEvent: onEvent
+            )
+        }
+
         if session.activeMode == .build {
             return try await runBuildSessionToCompletion(
                 session: session,
                 moderator: moderator,
                 debaters: debaters,
                 allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
                 modelLabels: modelLabels,
                 openRouterKey: openRouterKey,
                 isIncrementalFollowUp: false,
@@ -283,9 +316,125 @@ public final class DebateOrchestrator: Sendable {
             moderator: moderator,
             debaters: debaters,
             allPersonas: allPersonas,
+            modelCatalog: modelCatalog,
             modelLabels: modelLabels,
             openRouterKey: openRouterKey,
             isFollowUpRound: false,
+            steeringInbox: steeringInbox,
+            onEvent: onEvent
+        )
+    }
+
+    /// Approves a Coordinator's proposed team (with any user edits), seats the recruited + newly created specialists,
+    /// and immediately launches Debate Mode or Build Mode.
+    public func approveTeamProposal(
+        proposalID: UUID,
+        approvedMembers: [TeamProposalMember],
+        into initialSession: DebateSession,
+        moderator: Persona,
+        allPersonas: [Persona] = [],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
+        modelLabels: [String: String] = [:],
+        openRouterKey: String? = nil,
+        steeringInbox: SteeringInbox? = nil,
+        onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
+    ) async throws -> DebateSession {
+        var session = initialSession
+        if let idx = session.entries.firstIndex(where: {
+            if case .teamProposal(let p) = $0 { return p.id == proposalID }
+            return false
+        }), case .teamProposal(var proposal) = session.entries[idx] {
+            proposal.members = approvedMembers
+            proposal.isApproved = true
+            proposal.isRevised = false
+            session.entries[idx] = .teamProposal(proposal)
+        }
+
+        var seatedDebaters: [Persona] = []
+        var seenIDs: Set<UUID> = [moderator.id]
+        for member in approvedMembers where member.isIncluded {
+            let p = member.persona
+            guard !seenIDs.contains(p.id) else { continue }
+            seenIDs.insert(p.id)
+            if member.isNewlyCreated || p.isEphemeral {
+                var ephemeral = p
+                ephemeral.isSessionEphemeral = true
+                session.upsertSessionPersona(ephemeral)
+                seatedDebaters.append(ephemeral)
+            } else {
+                seatedDebaters.append(p)
+            }
+        }
+
+        // Safety fallback: if user unchecked everyone, keep at least one roster debater so the run can proceed
+        if seatedDebaters.isEmpty {
+            let fallback = allPersonas.filter { $0.id != moderator.id }.prefix(2)
+            seatedDebaters = Array(fallback)
+        }
+
+        session.debaterIDs = seatedDebaters.map(\.id)
+        session.updatedAt = Date()
+        await onEvent(.sessionUpdated(session))
+
+        if session.activeMode == .build {
+            return try await runBuildSessionToCompletion(
+                session: session,
+                moderator: moderator,
+                debaters: seatedDebaters,
+                allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
+                modelLabels: modelLabels,
+                openRouterKey: openRouterKey,
+                isIncrementalFollowUp: false,
+                steeringInbox: steeringInbox,
+                onEvent: onEvent
+            )
+        }
+
+        return try await runDebateToVerdict(
+            session: session,
+            moderator: moderator,
+            debaters: seatedDebaters,
+            allPersonas: allPersonas,
+            modelCatalog: modelCatalog,
+            modelLabels: modelLabels,
+            openRouterKey: openRouterKey,
+            isFollowUpRound: false,
+            steeringInbox: steeringInbox,
+            onEvent: onEvent
+        )
+    }
+
+    /// Asks the Coordinator to revise its previous team proposal based on user feedback, then pauses again for approval.
+    public func reviseTeamProposal(
+        proposalID: UUID,
+        revisionNote: String,
+        into initialSession: DebateSession,
+        moderator: Persona,
+        allPersonas: [Persona] = [],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
+        openRouterKey: String? = nil,
+        steeringInbox: SteeringInbox? = nil,
+        onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
+    ) async throws -> DebateSession {
+        var session = initialSession
+        if let idx = session.entries.firstIndex(where: {
+            if case .teamProposal(let p) = $0 { return p.id == proposalID }
+            return false
+        }), case .teamProposal(var proposal) = session.entries[idx] {
+            proposal.isRevised = true
+            session.entries[idx] = .teamProposal(proposal)
+        }
+        session.updatedAt = Date()
+        await onEvent(.sessionUpdated(session))
+
+        return try await runTeamAssemblyProposal(
+            into: session,
+            coordinator: moderator,
+            allPersonas: allPersonas,
+            modelCatalog: modelCatalog,
+            openRouterKey: openRouterKey,
+            revisionNote: revisionNote,
             steeringInbox: steeringInbox,
             onEvent: onEvent
         )
@@ -298,6 +447,7 @@ public final class DebateOrchestrator: Sendable {
         moderator: Persona,
         debaters: [Persona],
         allPersonas: [Persona] = [],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
         modelLabels: [String: String] = [:],
         openRouterKey: String? = nil,
         steeringInbox: SteeringInbox? = nil,
@@ -322,12 +472,27 @@ public final class DebateOrchestrator: Sendable {
             if case .verdict = $0 { return true }
             return false
         }
+
+        if session.isCoordinatorLed && !hadPriorVerdict && !hasApprovedTeamProposal(in: session) {
+            return try await runTeamAssemblyProposal(
+                into: session,
+                coordinator: moderator,
+                allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
+                openRouterKey: openRouterKey,
+                revisionNote: nil,
+                steeringInbox: steeringInbox,
+                onEvent: onEvent
+            )
+        }
+
         if session.activeMode == .build {
             return try await runBuildSessionToCompletion(
                 session: session,
                 moderator: moderator,
                 debaters: debaters,
                 allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
                 modelLabels: modelLabels,
                 openRouterKey: openRouterKey,
                 isIncrementalFollowUp: hadPriorVerdict,
@@ -340,6 +505,7 @@ public final class DebateOrchestrator: Sendable {
             moderator: moderator,
             debaters: debaters,
             allPersonas: allPersonas,
+            modelCatalog: modelCatalog,
             modelLabels: modelLabels,
             openRouterKey: openRouterKey,
             isFollowUpRound: hadPriorVerdict,
@@ -962,8 +1128,9 @@ public final class DebateOrchestrator: Sendable {
     private func runBuildSessionToCompletion(
         session initialSession: DebateSession,
         moderator: Persona,
-        debaters: [Persona],
+        debaters initialDebaters: [Persona],
         allPersonas: [Persona],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
         modelLabels: [String: String],
         openRouterKey: String?,
         isIncrementalFollowUp: Bool,
@@ -971,6 +1138,7 @@ public final class DebateOrchestrator: Sendable {
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
     ) async throws -> DebateSession {
         var session = initialSession
+        var debaters = initialDebaters
         let targetFolder = session.workspacePath ?? WorkspaceResolver.defaultWorkspacePath()
         let folderName = URL(fileURLWithPath: targetFolder).lastPathComponent
         try? FileManager.default.createDirectory(atPath: targetFolder, withIntermediateDirectories: true)
@@ -1044,6 +1212,14 @@ public final class DebateOrchestrator: Sendable {
         ))
         await onEvent(.sessionUpdated(session))
 
+        let buildSummonGuidance: String? = (session.isCoordinatorLed && debaters.count < TeamAssemblyPolicy.safetyMaxTeamSize)
+            ? DebatePrompts.dynamicSummonGuidanceBlock(
+                availableRoster: allPersonas,
+                seatedIDs: Set([moderator.id] + debaters.map(\.id)),
+                modelCatalog: modelCatalog
+            )
+            : nil
+
         let blueprintResp = try await callModel(ModelCallRequest(
             provider: moderator.provider,
             modelID: moderator.modelID,
@@ -1052,7 +1228,8 @@ public final class DebateOrchestrator: Sendable {
                 moderator: moderator,
                 debaters: debaters,
                 workspacePath: targetFolder,
-                extraInstruction: blueprintExtraInstruction
+                extraInstruction: blueprintExtraInstruction,
+                dynamicSummonGuidance: buildSummonGuidance
             ),
             userPrompt: buildTranscriptContext(for: session),
             allowWebSearch: session.allowWebSearch,
@@ -1060,6 +1237,19 @@ public final class DebateOrchestrator: Sendable {
             workspacePath: targetFolder,
             openRouterAPIKey: openRouterKey
         ), in: session)
+
+        if session.isCoordinatorLed, let blueprintJSON = JSONExtractor.parseObject(blueprintResp.rawText) {
+            await tryApplyMidSessionSummon(
+                from: blueprintJSON,
+                phaseLabel: "Build Blueprint",
+                coordinator: moderator,
+                session: &session,
+                debaters: &debaters,
+                allPersonas: allPersonas,
+                modelCatalog: modelCatalog,
+                onEvent: onEvent
+            )
+        }
 
         var blueprint = parseVerdict(raw: blueprintResp.rawText, moderator: moderator, debaters: debaters)
         blueprint.shouldAutoExecute = true
@@ -1597,8 +1787,9 @@ public final class DebateOrchestrator: Sendable {
     private func runDebateToVerdict(
         session initialSession: DebateSession,
         moderator: Persona,
-        debaters: [Persona],
+        debaters initialDebaters: [Persona],
         allPersonas: [Persona],
+        modelCatalog: AvailableModelCatalog = AvailableModelCatalog(),
         modelLabels: [String: String],
         openRouterKey: String?,
         isFollowUpRound: Bool,
@@ -1606,6 +1797,7 @@ public final class DebateOrchestrator: Sendable {
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
     ) async throws -> DebateSession {
         var session = initialSession
+        var debaters = initialDebaters
         session.stage = .debating
         await onEvent(.sessionUpdated(session))
 
@@ -1698,11 +1890,22 @@ public final class DebateOrchestrator: Sendable {
             try Task.checkCancellation()
             await onEvent(.activeThinkersChanged([moderator.id], statusLabel: "\(moderator.name) is framing the clash on the floor…"))
             let r1Board = buildTranscriptContext(for: session)
+            let r1SummonGuidance: String? = (session.isCoordinatorLed && debaters.count < TeamAssemblyPolicy.safetyMaxTeamSize)
+                ? DebatePrompts.dynamicSummonGuidanceBlock(
+                    availableRoster: allPersonas,
+                    seatedIDs: Set([moderator.id] + debaters.map(\.id)),
+                    modelCatalog: modelCatalog
+                )
+                : nil
             if let chairResp = try? await callModel(ModelCallRequest(
                 provider: moderator.provider,
                 modelID: moderator.modelID,
                 effort: .medium,
-                systemPrompt: DebatePrompts.chairFloorDirectionPrompt(moderator: moderator, debaters: debaters),
+                systemPrompt: DebatePrompts.chairFloorDirectionPrompt(
+                    moderator: moderator,
+                    debaters: debaters,
+                    dynamicSummonGuidance: r1SummonGuidance
+                ),
                 userPrompt: r1Board,
                 allowWebSearch: false,
                 toolPhase: .closedBook,
@@ -1727,6 +1930,18 @@ public final class DebateOrchestrator: Sendable {
                     spokenText: chairTurn.spokenTake,
                     contextLabel: "\(moderator.name) · Directing Floor"
                 )))
+                if session.isCoordinatorLed, let chairJSON = JSONExtractor.parseObject(chairResp.rawText) {
+                    await tryApplyMidSessionSummon(
+                        from: chairJSON,
+                        phaseLabel: "Round 1 Floor Direction",
+                        coordinator: moderator,
+                        session: &session,
+                        debaters: &debaters,
+                        allPersonas: allPersonas,
+                        modelCatalog: modelCatalog,
+                        onEvent: onEvent
+                    )
+                }
             }
         }
 
@@ -1999,6 +2214,13 @@ public final class DebateOrchestrator: Sendable {
                         statusLabel: "\(moderator.name) is checking consensus & mediating Round \(roundNum)…"
                     ))
                     let board = buildTranscriptContext(for: session)
+                    let medSummonGuidance: String? = (session.isCoordinatorLed && debaters.count < TeamAssemblyPolicy.safetyMaxTeamSize)
+                        ? DebatePrompts.dynamicSummonGuidanceBlock(
+                            availableRoster: allPersonas,
+                            seatedIDs: Set([moderator.id] + debaters.map(\.id)),
+                            modelCatalog: modelCatalog
+                        )
+                        : nil
                     if let medResp = try? await callModel(ModelCallRequest(
                         provider: moderator.provider,
                         modelID: moderator.modelID,
@@ -2006,7 +2228,8 @@ public final class DebateOrchestrator: Sendable {
                         systemPrompt: DebatePrompts.chairConsensusMediationPrompt(
                             moderator: moderator,
                             debaters: debaters,
-                            roundNumber: roundNum
+                            roundNumber: roundNum,
+                            dynamicSummonGuidance: medSummonGuidance
                         ),
                         userPrompt: board,
                         allowWebSearch: false,
@@ -2034,6 +2257,18 @@ public final class DebateOrchestrator: Sendable {
                             spokenText: medTurn.spokenTake,
                             contextLabel: consensusReached ? "\(moderator.name) · Consensus" : "\(moderator.name) · Mediating"
                         )))
+                        if session.isCoordinatorLed, !consensusReached, let medJSON {
+                            await tryApplyMidSessionSummon(
+                                from: medJSON,
+                                phaseLabel: "Round \(roundNum) Mediation",
+                                coordinator: moderator,
+                                session: &session,
+                                debaters: &debaters,
+                                allPersonas: allPersonas,
+                                modelCatalog: modelCatalog,
+                                onEvent: onEvent
+                            )
+                        }
                         if consensusReached && (steeringInbox?.hasPending != true) {
                             break
                         }
@@ -2921,6 +3156,19 @@ public final class DebateOrchestrator: Sendable {
                     }
                     sections.append(lines.joined(separator: "\n"))
                 }
+            case .teamProposal(let proposal):
+                let included = proposal.members.filter(\.isIncluded)
+                if !included.isEmpty {
+                    let statusTag = proposal.isApproved ? "APPROVED TEAM" : (proposal.isRevised ? "REVISED TEAM PROPOSAL" : "PROPOSED TEAM")
+                    let memberLines = included.map { m in
+                        let origin = m.isNewlyCreated ? "Created Specialist" : "Recruited Persona"
+                        return "- \(m.persona.name) (\(m.persona.title), \(origin), \(m.persona.provider.shortName)): \(m.rationale)"
+                    }.joined(separator: "\n")
+                    sections.append("\(statusTag) BY \(proposal.coordinatorName.uppercased()):\n\(proposal.teamRationale)\n\(memberLines)")
+                }
+            case .specialistSummoned(let summon):
+                let origin = summon.isNewlyCreated ? "Created Specialist" : "Recruited Persona"
+                sections.append("MID-SESSION SPECIALIST SUMMONED (\(summon.phaseLabel)): \(summon.coordinatorName) brought in \(summon.persona.name) (\(summon.persona.title), \(origin)) — \(summon.rationale)")
             case .roundBanner:
                 break
             case .turn(let t):
@@ -2979,6 +3227,376 @@ public final class DebateOrchestrator: Sendable {
             .map(String.init)
         let joined = words.joined(separator: " ")
         return joined.isEmpty ? "Council Session" : (words.count >= 7 ? "\(joined)…" : joined)
+    }
+
+    // MARK: - Coordinator-Led Dynamic Team Assembly & Mid-Session Summoning
+
+    private static let dynamicAccentPalette: [String] = [
+        "#38BDF8", "#34D399", "#F472B6", "#A78BFA", "#FB923C",
+        "#FBBF24", "#2DD4BF", "#F43F5E", "#60A5FA", "#818CF8",
+        "#4ADE80", "#E879F9"
+    ]
+
+    private static let dynamicSymbolPalette: [String] = [
+        "cpu.fill", "wrench.and.screwdriver.fill", "shield.lefthalf.filled", "sparkles",
+        "waveform.path.ecg", "network", "lock.shield.fill", "paintbrush.pointed.fill",
+        "chart.bar.xaxis", "terminal.fill", "eye.fill", "bolt.fill"
+    ]
+
+    private static let dynamicVoicePresetPalette: [String] = [
+        "orion", "lyra", "marcus", "sable", "ember", "kael", "sage", "rook", "warden", "vera"
+    ]
+
+    private func hasApprovedTeamProposal(in session: DebateSession) -> Bool {
+        session.entries.contains {
+            if case .teamProposal(let proposal) = $0 { return proposal.isApproved }
+            return false
+        }
+    }
+
+    private func runTeamAssemblyProposal(
+        into initialSession: DebateSession,
+        coordinator: Persona,
+        allPersonas: [Persona],
+        modelCatalog: AvailableModelCatalog,
+        openRouterKey: String?,
+        revisionNote: String?,
+        steeringInbox: SteeringInbox?,
+        onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
+    ) async throws -> DebateSession {
+        var session = initialSession
+        session.stage = .assemblingTeam
+        await onEvent(.sessionUpdated(session))
+        await onEvent(.activeThinkersChanged(
+            [coordinator.id],
+            statusLabel: revisionNote == nil
+                ? "\(coordinator.name) is assembling the optimal specialist team…"
+                : "\(coordinator.name) is revising the proposed team…"
+        ))
+
+        let sysPrompt = DebatePrompts.teamAssemblySystemPrompt(
+            coordinator: coordinator,
+            availableRoster: allPersonas,
+            modelCatalog: modelCatalog,
+            mode: session.activeMode,
+            workspacePath: session.workspacePath,
+            toolsEnabled: session.hasFullCLITools,
+            revisionNote: revisionNote
+        )
+
+        let resp = try await callModel(ModelCallRequest(
+            provider: coordinator.provider,
+            modelID: coordinator.modelID,
+            effort: coordinator.effort,
+            systemPrompt: sysPrompt,
+            userPrompt: buildTranscriptContext(for: session),
+            allowWebSearch: session.allowWebSearch,
+            toolPhase: researchPhase(for: session),
+            workspacePath: session.workspacePath,
+            openRouterAPIKey: openRouterKey
+        ), in: session)
+
+        _ = await drainSteeringMessages(steeringInbox, into: &session, onEvent: onEvent)
+
+        if let json = JSONExtractor.parseObject(resp.rawText),
+           let newTitle = (json["session_title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !newTitle.isEmpty,
+           session.title == "New Council Session" {
+            session.title = newTitle
+        }
+
+        let proposal = parseTeamProposal(
+            raw: resp.rawText,
+            coordinator: coordinator,
+            allPersonas: allPersonas,
+            existingSessionPersonas: session.ephemeralPersonas,
+            modelCatalog: modelCatalog
+        )
+
+        session.entries.append(.teamProposal(proposal))
+        session.stage = .awaitingTeamApproval
+        session.updatedAt = Date()
+        await onEvent(.activeThinkersChanged([], statusLabel: "Review & approve \(coordinator.name)'s proposed team…"))
+        await onEvent(.sessionUpdated(session))
+        await onEvent(.enqueueSpeech(SpeechQueueItem(
+            id: proposal.id,
+            persona: coordinator,
+            spokenText: proposal.spokenSummary,
+            contextLabel: "Team Proposal · \(coordinator.name)"
+        )))
+        return session
+    }
+
+    private func parseTeamProposal(
+        raw: String,
+        coordinator: Persona,
+        allPersonas: [Persona],
+        existingSessionPersonas: [Persona],
+        modelCatalog: AvailableModelCatalog
+    ) -> TeamProposal {
+        var members: [TeamProposalMember] = []
+        var usedIDs: Set<UUID> = [coordinator.id]
+        var usedNames: Set<String> = [coordinator.name.lowercased()]
+        var usedAccents: Set<String> = [coordinator.accentHex.uppercased()]
+        var usedVoices: Set<String> = [coordinator.voicePresetID.lowercased()]
+        var createdOffset = existingSessionPersonas.count
+
+        let candidateRoster = allPersonas.filter { $0.id != coordinator.id }
+
+        if let json = JSONExtractor.parseObject(raw) {
+            // 1. Recruited existing personas
+            if let selected = json["selected_personas"] as? [[String: Any]] {
+                for item in selected {
+                    guard members.count < TeamAssemblyPolicy.safetyMaxTeamSize else { break }
+                    let rawName = ((item["name"] as? String) ?? (item["persona_name"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !rawName.isEmpty else { continue }
+                    let rationale = ((item["rationale"] as? String) ?? (item["reason"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let match = candidateRoster.first(where: {
+                        $0.name.caseInsensitiveCompare(rawName) == .orderedSame
+                            || $0.name.localizedCaseInsensitiveContains(rawName)
+                            || rawName.localizedCaseInsensitiveContains($0.name)
+                    }), !usedIDs.contains(match.id) {
+                        usedIDs.insert(match.id)
+                        usedNames.insert(match.name.lowercased())
+                        usedAccents.insert(match.accentHex.uppercased())
+                        usedVoices.insert(match.voicePresetID.lowercased())
+                        members.append(TeamProposalMember(
+                            persona: match,
+                            isNewlyCreated: false,
+                            rationale: rationale.isEmpty ? match.tagline : rationale,
+                            isIncluded: true
+                        ))
+                    }
+                }
+            }
+
+            // 2. Newly created session specialists
+            if let created = json["created_personas"] as? [[String: Any]] {
+                for item in created {
+                    guard members.count < TeamAssemblyPolicy.safetyMaxTeamSize else { break }
+                    let rationale = ((item["rationale"] as? String) ?? (item["reason"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let persona = buildEphemeralPersona(
+                        from: item,
+                        usedNames: &usedNames,
+                        usedAccents: &usedAccents,
+                        usedVoices: &usedVoices,
+                        diversityIndex: createdOffset,
+                        modelCatalog: modelCatalog
+                    ) {
+                        createdOffset += 1
+                        usedIDs.insert(persona.id)
+                        members.append(TeamProposalMember(
+                            persona: persona,
+                            isNewlyCreated: true,
+                            rationale: rationale.isEmpty ? persona.tagline : rationale,
+                            isIncluded: true
+                        ))
+                    }
+                }
+            }
+
+            // Fallback if model returned valid JSON but empty team
+            if members.isEmpty {
+                for p in candidateRoster.prefix(3) {
+                    members.append(TeamProposalMember(
+                        persona: p,
+                        isNewlyCreated: false,
+                        rationale: p.tagline,
+                        isIncluded: true
+                    ))
+                }
+            }
+
+            let spokenRaw = (json["spoken_summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackSpoken = "I put together a team of \(members.count) specialists for this task. Take a quick look and approve when you are ready to begin."
+            let spokenSummary = SpokenTextSanitizer.clean(spokenRaw.isEmpty ? fallbackSpoken : spokenRaw)
+            let teamRationale = ((json["team_rationale"] as? String) ?? (json["supporting_notes"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            return TeamProposal(
+                coordinatorID: coordinator.id,
+                coordinatorName: coordinator.name,
+                coordinatorAccentHex: coordinator.accentHex,
+                spokenSummary: spokenSummary,
+                teamRationale: teamRationale.isEmpty ? spokenSummary : teamRationale,
+                members: members
+            )
+        }
+
+        // Complete JSON parse failure fallback: seat top 3 available roster personas so the user is never blocked
+        let fallbackMembers = candidateRoster.prefix(3).map { p in
+            TeamProposalMember(persona: p, isNewlyCreated: false, rationale: p.tagline, isIncluded: true)
+        }
+        return TeamProposal(
+            coordinatorID: coordinator.id,
+            coordinatorName: coordinator.name,
+            coordinatorAccentHex: coordinator.accentHex,
+            spokenSummary: "I drafted a starting team of \(fallbackMembers.count) specialists. Review the lineup and approve when you are ready.",
+            teamRationale: "Default specialist lineup selected because the coordinator returned an unformatted response.",
+            members: fallbackMembers
+        )
+    }
+
+    private func buildEphemeralPersona(
+        from dict: [String: Any],
+        usedNames: inout Set<String>,
+        usedAccents: inout Set<String>,
+        usedVoices: inout Set<String>,
+        diversityIndex: Int,
+        modelCatalog: AvailableModelCatalog
+    ) -> Persona? {
+        let rawName = ((dict["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawName.isEmpty else { return nil }
+
+        // Ensure unique name
+        var uniqueName = rawName
+        var suffix = 2
+        while usedNames.contains(uniqueName.lowercased()) {
+            uniqueName = "\(rawName) \(suffix)"
+            suffix += 1
+        }
+        usedNames.insert(uniqueName.lowercased())
+
+        let title = ((dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "The Specialist"
+        let tagline = ((dict["tagline"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Task specialist created for this session."
+        let personality = ((dict["personality"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Focused domain specialist who evaluates trade-offs directly and demands clear technical evidence."
+        let baseStyle = ((dict["debate_style"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Direct, clear, and evidence-first."
+        let debateStyle = "\(baseStyle)\n\n\(DefaultRoster.plainLanguageDebateRule)"
+
+        // Resolve provider & model against connected providers, spreading across ready providers for diversity
+        let ready = modelCatalog.readyProviders
+        let requestedProvider = (dict["provider"] as? String)
+            .flatMap { AIProvider(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        let chosenProvider: AIProvider = {
+            if let req = requestedProvider, ready.contains(req) {
+                return req
+            }
+            return ready[diversityIndex % max(1, ready.count)]
+        }()
+
+        let providerModels = modelCatalog.models(for: chosenProvider)
+        let requestedModelID = ((dict["model_id"] as? String) ?? (dict["model"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenModelID: String = {
+            if !requestedModelID.isEmpty,
+               let exact = providerModels.first(where: { $0.id.caseInsensitiveCompare(requestedModelID) == .orderedSame }) {
+                return exact.id
+            }
+            return modelCatalog.topModel(for: chosenProvider)?.id ?? providerModels.first?.id ?? "claude-opus-5-5"
+        }()
+
+        let requestedEffort = (dict["effort"] as? String)
+            .flatMap { ReasoningEffort(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        let chosenEffort: ReasoningEffort = requestedEffort ?? .high
+
+        let rawSpecialties = (dict["task_specialties"] as? [String])?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        // Assign distinct accent, icon, and voice preset
+        let accentHex = Self.dynamicAccentPalette.first(where: { !usedAccents.contains($0.uppercased()) })
+            ?? Self.dynamicAccentPalette[diversityIndex % Self.dynamicAccentPalette.count]
+        usedAccents.insert(accentHex.uppercased())
+
+        let avatarSymbol = Self.dynamicSymbolPalette[diversityIndex % Self.dynamicSymbolPalette.count]
+        let voicePresetID = Self.dynamicVoicePresetPalette.first(where: { !usedVoices.contains($0.lowercased()) })
+            ?? Self.dynamicVoicePresetPalette[diversityIndex % Self.dynamicVoicePresetPalette.count]
+        usedVoices.insert(voicePresetID.lowercased())
+
+        return Persona(
+            name: uniqueName,
+            title: title,
+            tagline: tagline,
+            role: .debater,
+            provider: chosenProvider,
+            modelID: chosenModelID,
+            effort: chosenEffort,
+            personality: personality,
+            debateStyle: debateStyle,
+            taskSpecialties: (rawSpecialties?.isEmpty == false) ? rawSpecialties : nil,
+            accentHex: accentHex,
+            avatarSymbol: avatarSymbol,
+            voicePresetID: voicePresetID,
+            voiceExaggeration: 0.44,
+            isBuiltIn: false,
+            isSessionEphemeral: true
+        )
+    }
+
+    private func tryApplyMidSessionSummon(
+        from json: [String: Any],
+        phaseLabel: String,
+        coordinator: Persona,
+        session: inout DebateSession,
+        debaters: inout [Persona],
+        allPersonas: [Persona],
+        modelCatalog: AvailableModelCatalog,
+        onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
+    ) async {
+        guard debaters.count < TeamAssemblyPolicy.safetyMaxTeamSize,
+              let summonDict = json["summon_persona"] as? [String: Any] else {
+            return
+        }
+
+        let rationale = ((summonDict["rationale"] as? String) ?? (summonDict["reason"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let seatedIDs = Set([coordinator.id] + debaters.map(\.id))
+
+        var summonedPersona: Persona?
+        var isNewlyCreated = false
+
+        if let existingName = (summonDict["existing_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingName.isEmpty,
+           let match = allPersonas.first(where: {
+               !seatedIDs.contains($0.id) && (
+                   $0.name.caseInsensitiveCompare(existingName) == .orderedSame
+                       || $0.name.localizedCaseInsensitiveContains(existingName)
+                       || existingName.localizedCaseInsensitiveContains($0.name)
+               )
+           }) {
+            summonedPersona = match
+            isNewlyCreated = false
+        } else if let createDict = summonDict["create"] as? [String: Any] {
+            var usedNames = Set(([coordinator] + debaters + allPersonas).map { $0.name.lowercased() })
+            var usedAccents = Set(([coordinator] + debaters).map { $0.accentHex.uppercased() })
+            var usedVoices = Set(([coordinator] + debaters).map { $0.voicePresetID.lowercased() })
+            if let created = buildEphemeralPersona(
+                from: createDict,
+                usedNames: &usedNames,
+                usedAccents: &usedAccents,
+                usedVoices: &usedVoices,
+                diversityIndex: debaters.count + session.ephemeralPersonas.count,
+                modelCatalog: modelCatalog
+            ) {
+                session.upsertSessionPersona(created)
+                summonedPersona = created
+                isNewlyCreated = true
+            }
+        }
+
+        guard let joined = summonedPersona else { return }
+        debaters.append(joined)
+        if !session.debaterIDs.contains(joined.id) {
+            session.debaterIDs.append(joined.id)
+        }
+
+        let summonEntry = MidSessionSummon(
+            coordinatorName: coordinator.name,
+            persona: joined,
+            isNewlyCreated: isNewlyCreated,
+            rationale: rationale.isEmpty ? joined.tagline : rationale,
+            phaseLabel: phaseLabel
+        )
+        session.entries.append(.specialistSummoned(summonEntry))
+        session.updatedAt = Date()
+        await onEvent(.sessionUpdated(session))
     }
 }
 

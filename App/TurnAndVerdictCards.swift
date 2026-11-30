@@ -432,6 +432,511 @@ struct InterviewExchangeCardView: View {
     }
 }
 
+// MARK: - Coordinator-Led Team Proposal & Approval Card
+
+struct TeamProposalCardView: View {
+    @ObservedObject var model: AppModel
+    let proposal: TeamProposal
+
+    @State private var draftMembers: [TeamProposalMember]
+    @State private var revisionNote: String = ""
+
+    init(model: AppModel, proposal: TeamProposal) {
+        self.model = model
+        self.proposal = proposal
+        self._draftMembers = State(initialValue: proposal.members)
+    }
+
+    private var includedCount: Int {
+        draftMembers.filter(\.isIncluded).count
+    }
+
+    private var canEdit: Bool {
+        !proposal.isApproved && !proposal.isRevised && !(model.currentSession?.stage.isBusy ?? false)
+    }
+
+    private var addableRosterPersonas: [Persona] {
+        let existingIDs = Set([proposal.coordinatorID] + draftMembers.map(\.persona.id))
+        return model.personas.filter { !existingIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        let accent = Color(hex: proposal.coordinatorAccentHex)
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(StudioTheme.emerald.opacity(0.20))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(StudioTheme.emerald)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 7) {
+                        Text("\(proposal.coordinatorName) · Proposed Specialist Team")
+                            .font(.system(size: 14, weight: .bold, design: .serif))
+                            .foregroundStyle(StudioTheme.inkPrimary)
+
+                        if proposal.isApproved {
+                            Text("APPROVED")
+                                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                .tracking(0.6)
+                                .foregroundStyle(StudioTheme.emerald)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(StudioTheme.emerald.opacity(0.16)))
+                        } else if proposal.isRevised {
+                            Text("SUPERSEDED")
+                                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                .tracking(0.6)
+                                .foregroundStyle(StudioTheme.inkMuted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.white.opacity(0.08)))
+                        } else {
+                            Text("REVIEW & APPROVE")
+                                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                .tracking(0.6)
+                                .foregroundStyle(StudioTheme.brassBright)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(StudioTheme.brass.opacity(0.18)))
+                        }
+                    }
+
+                    Text("\(includedCount) specialist\(includedCount == 1 ? "" : "s") selected · Recruited from roster & created for this task")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioTheme.inkMuted)
+                }
+
+                Spacer()
+            }
+
+            if !proposal.spokenSummary.isEmpty {
+                ExpressiveSpokenTextView(
+                    rawText: proposal.spokenSummary,
+                    accent: accent,
+                    showCues: model.preferences.showVocalTagsInText
+                )
+            }
+
+            if !proposal.teamRationale.isEmpty && proposal.teamRationale != proposal.spokenSummary {
+                Text(proposal.teamRationale)
+                    .font(.system(size: 12))
+                    .foregroundStyle(StudioTheme.inkSecondary)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+            }
+
+            VStack(spacing: 8) {
+                ForEach($draftMembers) { $member in
+                    memberRow(member: $member)
+                }
+            }
+
+            if canEdit {
+                HStack(spacing: 8) {
+                    if !addableRosterPersonas.isEmpty {
+                        Menu {
+                            ForEach(addableRosterPersonas) { candidate in
+                                Button {
+                                    draftMembers.append(TeamProposalMember(
+                                        persona: candidate,
+                                        isNewlyCreated: false,
+                                        rationale: candidate.tagline,
+                                        isIncluded: true
+                                    ))
+                                } label: {
+                                    Text("\(candidate.name) — \(candidate.title) (\(candidate.provider.shortName))")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "person.badge.plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Add Roster Persona")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(StudioTheme.sky.opacity(0.12)))
+                        .overlay(Capsule().strokeBorder(StudioTheme.sky.opacity(0.32), lineWidth: 1))
+                        .foregroundStyle(StudioTheme.sky)
+                    }
+
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Optional tweak note (e.g. \"add a security auditor\" or \"swap UI to Claude\")…", text: $revisionNote)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(StudioTheme.inkPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(0.04))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                        )
+                        .onSubmit {
+                            if !revisionNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                model.reviseTeamProposal(proposalID: proposal.id, revisionNote: revisionNote)
+                            }
+                        }
+
+                    Button {
+                        model.reviseTeamProposal(proposalID: proposal.id, revisionNote: revisionNote)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Revise")
+                        }
+                    }
+                    .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.sky))
+                    .disabled(revisionNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button {
+                        model.approveTeamProposal(proposalID: proposal.id, members: draftMembers)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("Approve Team & Start (\(includedCount))")
+                        }
+                    }
+                    .buttonStyle(BrassPrimaryButtonStyle())
+                    .disabled(includedCount == 0)
+                }
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(StudioTheme.cardSurface.opacity(0.95))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    (proposal.isApproved ? StudioTheme.emerald : accent).opacity(proposal.isRevised ? 0.16 : 0.36),
+                    lineWidth: 1.1
+                )
+        )
+        .opacity(proposal.isRevised ? 0.62 : 1.0)
+        .onChange(of: proposal.members) { _, updated in
+            draftMembers = updated
+        }
+    }
+
+    @ViewBuilder
+    private func memberRow(member: Binding<TeamProposalMember>) -> some View {
+        let m = member.wrappedValue
+        let p = m.persona
+        let pAccent = Color(hex: p.accentHex)
+
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 10) {
+                if canEdit {
+                    Button {
+                        member.isIncluded.wrappedValue.toggle()
+                    } label: {
+                        Image(systemName: m.isIncluded ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 15))
+                            .foregroundStyle(m.isIncluded ? StudioTheme.emerald : StudioTheme.inkMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
+                }
+
+                ZStack {
+                    Circle()
+                        .fill(pAccent.opacity(0.20))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: p.avatarSymbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(pAccent)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    memberHeaderRow(member: m)
+
+                    Text(m.rationale)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    memberModelRow(member: member)
+                        .padding(.top, 2)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(m.isIncluded ? Color.white.opacity(0.04) : Color.white.opacity(0.015))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(m.isIncluded ? pAccent.opacity(0.24) : Color.white.opacity(0.05), lineWidth: 1)
+        )
+        .opacity(m.isIncluded ? 1.0 : 0.50)
+    }
+
+    @ViewBuilder
+    private func memberHeaderRow(member m: TeamProposalMember) -> some View {
+        let p = m.persona
+        let isSaved = model.isPersonaInPermanentRoster(p.id)
+        let originTint = m.isNewlyCreated ? StudioTheme.sky : StudioTheme.brass
+        let originLabelTint = m.isNewlyCreated ? StudioTheme.sky : StudioTheme.brassBright
+
+        HStack(spacing: 6) {
+            Text(p.name)
+                .font(.system(size: 13, weight: .bold, design: .serif))
+                .foregroundStyle(m.isIncluded ? StudioTheme.inkPrimary : StudioTheme.inkMuted)
+
+            Text(p.title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(StudioTheme.inkSecondary)
+                .lineLimit(1)
+
+            Text(m.isNewlyCreated ? "CREATED" : "RECRUITED")
+                .font(.system(size: 8.5, weight: .heavy, design: .rounded))
+                .tracking(0.5)
+                .foregroundStyle(originLabelTint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(originTint.opacity(0.16)))
+
+            Spacer(minLength: 4)
+
+            if m.isNewlyCreated {
+                if isSaved {
+                    Label("Saved", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(StudioTheme.emerald)
+                } else {
+                    Button {
+                        model.saveEphemeralPersonaToRoster(p)
+                    } label: {
+                        Label("Save to Roster", systemImage: "plus.circle")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(StudioTheme.sky)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(StudioTheme.sky.opacity(0.13)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func memberModelRow(member: Binding<TeamProposalMember>) -> some View {
+        let m = member.wrappedValue
+        let p = m.persona
+
+        HStack(spacing: 8) {
+            if canEdit && m.isNewlyCreated {
+                providerPickerMenu(member: member)
+                modelPickerMenu(member: member)
+                effortPickerMenu(member: member)
+            } else {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color(hex: p.provider.brandHex))
+                        .frame(width: 5.5, height: 5.5)
+                    Text("\(p.provider.shortName) · \(model.displayLabel(for: p.provider, modelID: p.modelID)) · \(p.effort.displayName)")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(StudioTheme.inkMuted)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func providerPickerMenu(member: Binding<TeamProposalMember>) -> some View {
+        let p = member.wrappedValue.persona
+        Menu {
+            ForEach(AIProvider.allCases) { prov in
+                Button(prov.shortName) {
+                    var updated = member.persona.wrappedValue
+                    updated.provider = prov
+                    if let firstModel = model.modelCatalog[prov]?.first {
+                        updated.modelID = firstModel.id
+                    }
+                    member.persona.wrappedValue = updated
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(Color(hex: p.provider.brandHex))
+                    .frame(width: 5.5, height: 5.5)
+                Text(p.provider.shortName)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8))
+            }
+            .foregroundStyle(StudioTheme.inkPrimary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Color.white.opacity(0.06)))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func modelPickerMenu(member: Binding<TeamProposalMember>) -> some View {
+        let p = member.wrappedValue.persona
+        let modelsForProv = model.modelCatalog[p.provider] ?? []
+        Menu {
+            ForEach(modelsForProv) { mItem in
+                Button(mItem.displayName) {
+                    var updated = member.persona.wrappedValue
+                    updated.modelID = mItem.id
+                    member.persona.wrappedValue = updated
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(model.displayLabel(for: p.provider, modelID: p.modelID))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8))
+            }
+            .foregroundStyle(StudioTheme.inkSecondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Color.white.opacity(0.06)))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func effortPickerMenu(member: Binding<TeamProposalMember>) -> some View {
+        let p = member.wrappedValue.persona
+        Menu {
+            ForEach(ReasoningEffort.allCases) { eff in
+                Button(eff.displayName) {
+                    var updated = member.persona.wrappedValue
+                    updated.effort = eff
+                    member.persona.wrappedValue = updated
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text("Effort: \(p.effort.displayName)")
+                    .font(.system(size: 10, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8))
+            }
+            .foregroundStyle(StudioTheme.inkMuted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Color.white.opacity(0.05)))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
+// MARK: - Mid-Session Summoned Specialist Banner
+
+struct SpecialistSummonedCardView: View {
+    @ObservedObject var model: AppModel
+    let summon: MidSessionSummon
+
+    var body: some View {
+        let p = summon.persona
+        let accent = Color(hex: p.accentHex)
+        let isSaved = model.isPersonaInPermanentRoster(p.id)
+
+        HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill(accent.opacity(0.22))
+                    .frame(width: 30, height: 30)
+                Image(systemName: p.avatarSymbol)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(StudioTheme.emerald)
+                    Text("\(summon.coordinatorName) summoned \(p.name) (\(p.title))")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(StudioTheme.inkPrimary)
+
+                    Text(summon.isNewlyCreated ? "CREATED" : "RECRUITED")
+                        .font(.system(size: 8.5, weight: .heavy, design: .rounded))
+                        .tracking(0.5)
+                        .foregroundStyle(summon.isNewlyCreated ? StudioTheme.sky : StudioTheme.brassBright)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill((summon.isNewlyCreated ? StudioTheme.sky : StudioTheme.brass).opacity(0.16)))
+
+                    Text("· \(summon.phaseLabel)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(StudioTheme.inkMuted)
+                }
+
+                Text(summon.rationale)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioTheme.inkSecondary)
+
+                Text("\(p.provider.shortName) · \(model.displayLabel(for: p.provider, modelID: p.modelID))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(StudioTheme.inkMuted)
+            }
+
+            Spacer(minLength: 8)
+
+            if summon.isNewlyCreated {
+                if isSaved {
+                    Label("Saved", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(StudioTheme.emerald)
+                } else {
+                    Button {
+                        model.saveEphemeralPersonaToRoster(p)
+                    } label: {
+                        Label("Save to Roster", systemImage: "plus.circle")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(StudioTheme.sky)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(StudioTheme.sky.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(StudioTheme.emerald.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(StudioTheme.emerald.opacity(0.32), lineWidth: 1)
+        )
+    }
+}
+
 // MARK: - Compact Two-Layer Debate Turn Card
 
 struct DebateTurnCardView: View {
@@ -494,6 +999,23 @@ struct DebateTurnCardView: View {
                     }
 
                     Spacer()
+
+                    if let sessionPersona = model.persona(for: turn.personaID),
+                       sessionPersona.isEphemeral,
+                       !model.isPersonaInPermanentRoster(turn.personaID) {
+                        Button {
+                            model.saveEphemeralPersonaToRoster(sessionPersona)
+                        } label: {
+                            Label("Save to Roster", systemImage: "plus.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(StudioTheme.sky)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(StudioTheme.sky.opacity(0.13)))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Save \(turn.personaName) to your permanent Persona Studio roster")
+                    }
 
                     if isSpeakingNow {
                         LiveEqualizerBars(level: model.voiceEngine.speakerLevel, color: accent, barCount: 5, maxHeight: 14)

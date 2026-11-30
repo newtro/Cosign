@@ -226,8 +226,8 @@ private struct SidebarSessionRow: View {
     private var indicatorColor: Color {
         switch session.stage {
         case .completed: return StudioTheme.emerald
-        case .awaitingInterviewAnswers: return StudioTheme.brassBright
-        case .scanningIntake, .debating, .synthesizingVerdict: return StudioTheme.sky
+        case .awaitingInterviewAnswers, .awaitingTeamApproval: return StudioTheme.brassBright
+        case .scanningIntake, .assemblingTeam, .debating, .synthesizingVerdict: return StudioTheme.sky
         case .error: return StudioTheme.crimson
         default: return StudioTheme.inkMuted.opacity(0.5)
         }

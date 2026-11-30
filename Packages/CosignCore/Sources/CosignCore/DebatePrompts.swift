@@ -11,7 +11,8 @@ public enum JSONExtractor {
         "files_summary", "how_to_run", "consensus_reached",
         "completeness_percent", "is_complete", "missing_items",
         "accepted_blockers", "unresolvable_reasons", "wave",
-        "needs_extra_round"
+        "needs_extra_round", "spoken_summary", "team_rationale",
+        "selected_personas", "created_personas", "summon_persona"
     ]
 
     /// Extracts the outermost JSON object `{ ... }` from an LLM response even if wrapped in markdown fences,
@@ -484,11 +485,137 @@ public enum DebatePrompts {
         """
     }
 
+    public static func dynamicSummonGuidanceBlock(
+        availableRoster: [Persona],
+        seatedIDs: Set<UUID>,
+        modelCatalog: AvailableModelCatalog
+    ) -> String {
+        let bench = availableRoster.filter { !seatedIDs.contains($0.id) }
+        let benchList = bench.isEmpty
+            ? "(No additional bench personas — you may create a bespoke specialist if needed.)"
+            : bench.map { p in
+                let spec = p.routingDescription.map { " | \($0)" } ?? ""
+                return "- \(p.name) (\(p.title)) [\(p.provider.shortName)]\(spec)"
+            }.joined(separator: "\n")
+
+        return """
+        OPTIONAL MID-SESSION SPECIALIST SUMMONING (COORDINATOR-LED MODE):
+        ONLY if a genuine domain gap or unexpected technical blocker just emerged that no currently seated specialist covers well, you may optionally include a `"summon_persona"` object in your JSON to bring in ONE additional specialist immediately (they auto-join for the next round/wave). Leave `"summon_persona"` null or omitted if the current team is already sufficient — never add redundant generalists.
+        Available bench personas you can recruit by name:
+        \(benchList)
+        Available providers & top models if you need to create a bespoke specialist:
+        \(modelCatalog.promptDescription())
+        Schema when summoning (choose either `existing_name` OR `create`, never both):
+        "summon_persona": {
+          "existing_name": "Exact Bench Persona First Name (or omit if creating)",
+          "rationale": "1 concrete sentence on what gap this specialist fills",
+          "create": {
+            "name": "Short distinct first name",
+            "title": "The <Role>",
+            "tagline": "1-sentence specialty summary",
+            "personality": "2-3 sentences defining their expertise and perspective",
+            "debate_style": "1-2 literal sentences defining how they communicate",
+            "provider": "claude|codex|agy|openrouter",
+            "model_id": "Exact model id from the available list above",
+            "effort": "high",
+            "task_specialties": ["Optional specialty tag"]
+          }
+        }
+        """
+    }
+
+    public static func teamAssemblySystemPrompt(
+        coordinator: Persona,
+        availableRoster: [Persona],
+        modelCatalog: AvailableModelCatalog,
+        mode: CouncilMode,
+        workspacePath: String?,
+        toolsEnabled: Bool,
+        revisionNote: String? = nil
+    ) -> String {
+        let candidates = availableRoster.filter { $0.id != coordinator.id }
+        let rosterLines = candidates.map { p in
+            let routing = p.routingDescription.map { " | \($0)" } ?? ""
+            return "- \(p.name) (\(p.title)) [\(p.provider.rawValue) / \(p.modelID)]: \(p.tagline)\(routing)"
+        }.joined(separator: "\n")
+
+        let modeObjective: String = mode == .build
+            ? "You are assembling a **BUILD MODE** engineering team to design, implement, and verify real code/artifacts inside `\(workspacePath ?? ".")`. Ensure clean, non-overlapping domain ownership across builders AND include at least one rigorous QA/verification specialist."
+            : "You are assembling a **DEBATE MODE** council to investigate, challenge assumptions, and converge on the highest-quality decision. Ensure complementary domain expertise AND at least one genuinely skeptical/adversarial lens so the group never rubber-stamps weak ideas."
+
+        let revisionBlock: String = {
+            let trimmed = revisionNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmed.isEmpty else { return "" }
+            return """
+
+            USER REVISION REQUEST ON YOUR PREVIOUS TEAM PROPOSAL:
+            \(trimmed)
+            Update the proposed team directly to satisfy this feedback.
+            """
+        }()
+
+        return """
+        You are \(coordinator.name), \(coordinator.title), chosen by the user as the **Team Coordinator** for this session.
+        Personality: \(coordinator.personality)
+        Style: \(coordinator.debateStyle)
+
+        \(workspaceToolsBlock(workspacePath: workspacePath, toolsEnabled: toolsEnabled, allowWrites: false))
+
+        YOUR MISSION — ASSEMBLE THE OPTIMAL TEAM:
+        \(modeObjective)
+
+        TEAM DESIGN RULES (QUALITY FIRST, NO HARD HEADCOUNT CAP):
+        1. **Quality over resources, with discipline:** There is NO fixed team size limit. Choose the exact number of specialists that produces the best possible outcome—a tight, focused problem might only need 2–3 specialists, while a complex multi-domain architecture or full-stack build might justify 5–8+. Never pad the roster with redundant generalists; every single seat must bring a distinct domain, perspective, or verification lens that materially improves the final result.
+        2. **Recruit from existing personas when they fit well:** Reuse personas from the existing roster below whenever their expertise, style, and routing signals match the task.
+        3. **Create bespoke specialists whenever a gap exists:** Whenever the task benefits from specialized domain knowledge, a specific engineering discipline, or a unique critical angle not covered by the existing roster, create new session specialists in `created_personas`.
+        4. **Cross-model diversity & top-tier quality:** For newly created specialists, spread roles across the user's connected providers below using top frontier models and `high` (or `xhigh`/`max`) reasoning effort so the council benefits from genuine model-family diversity and maximum reasoning quality. Match each model to the role where it shines.
+        5. **Distinct names:** Never give a newly created persona the same name as yourself (\(coordinator.name)) or any existing roster persona.
+        \(revisionBlock)
+
+        EXISTING ROSTER YOU CAN RECRUIT FROM:
+        \(rosterLines.isEmpty ? "(No other existing personas available — create the full specialist team.)" : rosterLines)
+
+        CONNECTED PROVIDERS & TOP DISCOVERED MODELS FOR NEW SPECIALISTS:
+        \(modelCatalog.promptDescription())
+
+        \(expressiveVoiceGuidance)
+
+        Return ONLY valid JSON:
+        {
+          "session_title": "Short 3-6 word literal title for this session",
+          "spoken_summary": "2-3 warm, direct, literal spoken sentences introducing the team you assembled and why each role matters.",
+          "team_rationale": "Concise markdown summary explaining the overall team strategy and how the roles complement each other.",
+          "selected_personas": [
+            {
+              "name": "Exact Existing Persona First Name",
+              "rationale": "1 concrete sentence explaining why this existing persona earns a seat on this task."
+            }
+          ],
+          "created_personas": [
+            {
+              "name": "Short distinct first name (e.g. Kira, Devon, Priya)",
+              "title": "The <Specific Specialist Title>",
+              "tagline": "1-sentence literal summary of their focus",
+              "personality": "2-4 sentences defining their domain mastery, standards, and how they evaluate trade-offs.",
+              "debate_style": "1-2 literal sentences defining their communication style.",
+              "provider": "claude|codex|agy|openrouter",
+              "model_id": "Exact model ID from the connected list above",
+              "effort": "high",
+              "task_specialties": ["Optional matching specialty tag(s) such as Systems & Backend, Frontend & UI, Tests & QA, Writing & Copy, Creative & Design, Tooling & Scripts, Visual & AAA Polish"],
+              "rationale": "1 concrete sentence explaining what gap this bespoke specialist fills."
+            }
+          ]
+        }
+        """
+    }
+
     public static func chairFloorDirectionPrompt(
         moderator: Persona,
-        debaters: [Persona]
+        debaters: [Persona],
+        dynamicSummonGuidance: String? = nil
     ) -> String {
         let names = debaters.map(\.name).joined(separator: ", ")
+        let summonBlock = dynamicSummonGuidance.map { "\n\($0)\n" } ?? ""
         return """
         You are \(moderator.name), \(moderator.title), actively moderating the live conversation between \(names).
         Personality: \(moderator.personality)
@@ -496,7 +623,7 @@ public enum DebatePrompts {
 
         YOUR TASK — DIRECT THE FLOOR:
         Review the panelists' latest turns. Identify the single most important disagreement, unanswered risk, or trade-off between two or more panelists, call on them by first name in 1-3 brisk spoken sentences (`spoken_take`), and state what they need to resolve directly with each other right now.
-
+        \(summonBlock)
         \(expressiveVoiceGuidance)
 
         Return ONLY valid JSON:
@@ -553,9 +680,11 @@ public enum DebatePrompts {
     public static func chairConsensusMediationPrompt(
         moderator: Persona,
         debaters: [Persona],
-        roundNumber: Int
+        roundNumber: Int,
+        dynamicSummonGuidance: String? = nil
     ) -> String {
         let names = debaters.map(\.name).joined(separator: ", ")
+        let summonBlock = dynamicSummonGuidance.map { "\n\($0)\n" } ?? ""
         return """
         You are \(moderator.name), \(moderator.title), chairing an open-ended **"Run Until Consensus"** council debate between \(names) (just finished Round \(roundNumber)).
         Personality: \(moderator.personality)
@@ -567,7 +696,7 @@ public enum DebatePrompts {
            - Set `consensus_reached` to `false` if there is still an active, resolvable factual, technical, or strategic disagreement in the discussion.
         2. If `consensus_reached` is `false`, use `spoken_take` (1-3 clear spoken sentences) to summarize what is ALREADY agreed and focus the panelists strictly on resolving the single remaining disagreement in Round \(roundNumber + 1).
         3. If `consensus_reached` is `true`, use `spoken_take` (1-2 clear spoken sentences) to announce that the panel has reached agreement.
-
+        \(summonBlock)
         \(expressiveVoiceGuidance)
 
         Return ONLY valid JSON:
@@ -874,12 +1003,14 @@ public enum DebatePrompts {
         moderator: Persona,
         debaters: [Persona],
         workspacePath: String?,
-        extraInstruction: String = ""
+        extraInstruction: String = "",
+        dynamicSummonGuidance: String? = nil
     ) -> String {
         let roster = ([moderator] + debaters).map { "\($0.name) (\($0.title))" }.joined(separator: ", ")
         let extraBlock = extraInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? ""
             : "\nEXTRA USER BUILD NOTE:\n\(extraInstruction)\n"
+        let summonBlock = dynamicSummonGuidance.map { "\n\($0)\n" } ?? ""
         return """
         You are \(moderator.name), \(moderator.title), orchestrating **BUILD MODE** in `\(workspacePath ?? ".")` across the council (\(roster)).
         Personality: \(moderator.personality)
@@ -887,7 +1018,7 @@ public enum DebatePrompts {
         \(specialistRoutingBlock([moderator] + debaters))
 
         \(workspaceToolsBlock(workspacePath: workspacePath, toolsEnabled: true, allowWrites: false))
-        \(extraBlock)
+        \(extraBlock)\(summonBlock)
         YOUR TASK — CONCRETE MULTI-AGENT PARALLEL BUILD BLUEPRINT:
         Synthesize the agreed architecture (or prior Debate Verdict) into an actionable Build Blueprint with **2 to 6 scoped `execution_assignments`** organized into **Parallel Execution Waves (`"wave": 1`, `"wave": 2`, ...)** inside `\(workspacePath ?? ".")`:
         - **HONOR SPECIALIST ROUTING SIGNALS**: Assign each workstream (`assigned_to`) to the persona whose `PREFERRED FOR` specialties or routing signal best fit that work! In particular, if any persona is signaled for writing text / `Writing & Copy` and the work involves prose, narrative, dialogue, onboarding copy, READMEs, or pitch text, separate those text/copy files into their own parallel workstream assigned directly to that persona!

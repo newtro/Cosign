@@ -123,6 +123,70 @@ final class CosignAppTests: XCTestCase {
         XCTAssertEqual(committedPrompts.first?.steeredToPersonaName, "Vera")
     }
 
+    func testCoordinatorLedModeAnyCoordinatorAndSaveEphemeralPersonaToRoster() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cosign-coord-apptest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SessionStore(rootDirectory: tempDir)
+        let appModel = AppModel(store: store, testing: true)
+
+        // Switch to Coordinator-Led mode and pick Marcus (a debater) as Coordinator
+        appModel.setCurrentSessionTeamAssemblyMode(.coordinatorLed)
+        appModel.setCurrentSessionCoordinator(DefaultRoster.marcusID)
+
+        let session = try XCTUnwrap(appModel.currentSession)
+        XCTAssertTrue(session.isCoordinatorLed)
+        XCTAssertEqual(appModel.activeModerator(for: session).id, DefaultRoster.marcusID)
+        XCTAssertTrue(appModel.activeDebaters(for: session).isEmpty)
+
+        // Attach a session-scoped ephemeral specialist and verify AppModel resolves it & can promote it to permanent roster
+        let ephemeral = Persona(
+            name: "Kira",
+            title: "The Storage Specialist",
+            tagline: "SQLite WAL specialist",
+            role: .debater,
+            provider: .claude,
+            modelID: "claude-opus-5-5",
+            personality: "Rigorous",
+            debateStyle: "Literal",
+            accentHex: "#38BDF8",
+            avatarSymbol: "cpu.fill",
+            voicePresetID: "sable",
+            isBuiltIn: false,
+            isSessionEphemeral: true
+        )
+        var updated = session
+        updated.upsertSessionPersona(ephemeral)
+        updated.debaterIDs = [ephemeral.id]
+        updated.entries = [
+            .teamProposal(TeamProposal(
+                coordinatorID: DefaultRoster.marcusID,
+                coordinatorName: "Marcus",
+                coordinatorAccentHex: "#34D399",
+                spokenSummary: "I created Kira for storage.",
+                teamRationale: "Deep SQLite coverage.",
+                members: [
+                    TeamProposalMember(persona: ephemeral, isNewlyCreated: true, rationale: "Owns WAL.", isIncluded: true)
+                ]
+            ))
+        ]
+        appModel.sessions[0] = updated
+
+        XCTAssertEqual(appModel.persona(for: ephemeral.id)?.name, "Kira")
+        XCTAssertFalse(appModel.isPersonaInPermanentRoster(ephemeral.id))
+        XCTAssertEqual(appModel.activeDebaters(for: updated).map(\.name), ["Kira"])
+
+        // Render TeamProposalCardView in NSHostingView to verify zero SwiftUI layout issues
+        let hosting = NSHostingView(rootView: CosignRootView(model: appModel).environment(\.colorScheme, .dark))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1280, height: 860)
+        hosting.layoutSubtreeIfNeeded()
+
+        // 1-click Save to Roster promotes Kira permanently
+        appModel.saveEphemeralPersonaToRoster(ephemeral)
+        XCTAssertTrue(appModel.isPersonaInPermanentRoster(ephemeral.id))
+        XCTAssertFalse(try XCTUnwrap(appModel.personas.first(where: { $0.id == ephemeral.id })).isEphemeral)
+    }
+
     func testOptionalVisualUISnapshots() throws {
         guard let outDirPath = ProcessInfo.processInfo.environment["COSIGN_SNAPSHOT_DIR"], !outDirPath.isEmpty else {
             return

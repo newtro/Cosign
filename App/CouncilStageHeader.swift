@@ -48,9 +48,21 @@ struct CouncilStageHeader: View {
                                 .lineLimit(1)
                         }
                     } else {
-                        Text("\(session.activeMode.displayName) · \(debaters.count) Specialists + 1 Chair · Subscription CLIs")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(StudioTheme.inkMuted)
+                        if session.isCoordinatorLed {
+                            if debaters.isEmpty {
+                                Text("\(session.activeMode.displayName) · Coordinator-Led (\(moderator.name) will assemble team) · Subscription CLIs")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(StudioTheme.inkMuted)
+                            } else {
+                                Text("\(session.activeMode.displayName) · Coordinator-Led · \(debaters.count) Specialists + \(moderator.name)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(StudioTheme.inkMuted)
+                            }
+                        } else {
+                            Text("\(session.activeMode.displayName) · \(debaters.count) Specialists + 1 Chair · Subscription CLIs")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(StudioTheme.inkMuted)
+                        }
                     }
                 }
 
@@ -110,12 +122,15 @@ struct CouncilStageHeader: View {
                         model.showingLineupPopover.toggle()
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "person.3.sequence.fill")
+                            Image(systemName: session.isCoordinatorLed ? "wand.and.stars" : "person.3.sequence.fill")
                                 .font(.system(size: 11))
-                            Text("Lineup")
+                            Text(session.isCoordinatorLed ? "Coordinator" : "Lineup")
                         }
                     }
-                    .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.brass, active: model.showingLineupPopover))
+                    .buttonStyle(StudioPillButtonStyle(
+                        tint: session.isCoordinatorLed ? StudioTheme.emerald : StudioTheme.brass,
+                        active: model.showingLineupPopover || session.isCoordinatorLed
+                    ))
                     .disabled(session.stage.isBusy)
                     .popover(isPresented: $model.showingLineupPopover, arrowEdge: .bottom) {
                         LineupQuickPopover(model: model, session: session)
@@ -175,6 +190,8 @@ struct CouncilStageHeader: View {
             case .idle: return (session.activeMode == .build ? "Ready to Build" : "Ready", StudioTheme.inkMuted)
             case .scanningIntake: return ("Intake Scan", StudioTheme.brass)
             case .awaitingInterviewAnswers: return ("Awaiting Your Input", StudioTheme.brassBright)
+            case .assemblingTeam: return ("Assembling Team", StudioTheme.emerald)
+            case .awaitingTeamApproval: return ("Review Team", StudioTheme.brassBright)
             case .debating: return (session.activeMode == .build ? "Architecture Huddle" : "Live Debate", StudioTheme.sky)
             case .synthesizingVerdict: return (session.activeMode == .build ? "Build Blueprint" : "Drafting Verdict", StudioTheme.brassBright)
             case .executingPlan: return ("Building Code", StudioTheme.emerald)
@@ -221,12 +238,13 @@ struct CouncilStageHeader: View {
                 persona: moderator,
                 modelLabel: model.displayLabel(for: moderator.provider, modelID: moderator.modelID),
                 isModerator: true,
+                isCoordinator: session.isCoordinatorLed,
                 isAuditor: auditor?.id == moderator.id,
                 isThinking: model.activeThinkerIDs.contains(moderator.id),
                 isSpeaking: model.voiceEngine.activeItem?.persona.id == moderator.id && model.voiceEngine.isPlaying,
                 speakerLevel: model.voiceEngine.speakerLevel,
                 latestStance: latestStance(for: moderator.id, in: session),
-                expandToFill: expandToFill,
+                expandToFill: expandToFill && !debaters.isEmpty,
                 onToggleSpecialty: { spec in
                     model.togglePersonaSpecialty(personaID: moderator.id, specialty: spec)
                 }
@@ -239,22 +257,60 @@ struct CouncilStageHeader: View {
                 .frame(width: 1, height: 40)
                 .padding(.horizontal, 2)
 
-            ForEach(debaters) { debater in
-                CouncilSeatCard(
-                    persona: debater,
-                    modelLabel: model.displayLabel(for: debater.provider, modelID: debater.modelID),
-                    isModerator: false,
-                    isAuditor: auditor?.id == debater.id,
-                    isThinking: model.activeThinkerIDs.contains(debater.id),
-                    isSpeaking: model.voiceEngine.activeItem?.persona.id == debater.id && model.voiceEngine.isPlaying,
-                    speakerLevel: model.voiceEngine.speakerLevel,
-                    latestStance: latestStance(for: debater.id, in: session),
-                    expandToFill: expandToFill,
-                    onToggleSpecialty: { spec in
-                        model.togglePersonaSpecialty(personaID: debater.id, specialty: spec)
+            if debaters.isEmpty && session.isCoordinatorLed {
+                HStack(spacing: 10) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(StudioTheme.emerald)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dynamic Specialist Team")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(StudioTheme.inkPrimary)
+                        Text("\(moderator.name) will recruit existing personas and create bespoke specialists for your prompt")
+                            .font(.system(size: 11))
+                            .foregroundStyle(StudioTheme.inkMuted)
+                            .lineLimit(1)
                     }
-                ) {
-                    model.openStudio(for: debater.id)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: expandToFill ? .infinity : nil, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(StudioTheme.emerald.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                        .foregroundStyle(StudioTheme.emerald.opacity(0.32))
+                )
+            } else {
+                ForEach(debaters) { debater in
+                    let isEphemeralUnsaved = debater.isEphemeral && !model.isPersonaInPermanentRoster(debater.id)
+                    CouncilSeatCard(
+                        persona: debater,
+                        modelLabel: model.displayLabel(for: debater.provider, modelID: debater.modelID),
+                        isModerator: false,
+                        isEphemeralSession: isEphemeralUnsaved,
+                        isAuditor: auditor?.id == debater.id,
+                        isThinking: model.activeThinkerIDs.contains(debater.id),
+                        isSpeaking: model.voiceEngine.activeItem?.persona.id == debater.id && model.voiceEngine.isPlaying,
+                        speakerLevel: model.voiceEngine.speakerLevel,
+                        latestStance: latestStance(for: debater.id, in: session),
+                        expandToFill: expandToFill,
+                        onToggleSpecialty: isEphemeralUnsaved ? nil : { spec in
+                            model.togglePersonaSpecialty(personaID: debater.id, specialty: spec)
+                        },
+                        onSaveToRoster: isEphemeralUnsaved ? {
+                            model.saveEphemeralPersonaToRoster(debater)
+                        } : nil
+                    ) {
+                        if isEphemeralUnsaved {
+                            model.saveEphemeralPersonaToRoster(debater)
+                        }
+                        model.openStudio(for: debater.id)
+                    }
                 }
             }
 
@@ -292,6 +348,8 @@ struct CouncilSeatCard: View {
     let persona: Persona
     let modelLabel: String
     let isModerator: Bool
+    var isCoordinator: Bool = false
+    var isEphemeralSession: Bool = false
     var isAuditor: Bool = false
     let isThinking: Bool
     let isSpeaking: Bool
@@ -299,6 +357,7 @@ struct CouncilSeatCard: View {
     let latestStance: StanceKind?
     var expandToFill: Bool = false
     var onToggleSpecialty: ((String) -> Void)? = nil
+    var onSaveToRoster: (() -> Void)? = nil
     let onTap: () -> Void
 
     @State private var hovering = false
@@ -348,13 +407,22 @@ struct CouncilSeatCard: View {
                             .foregroundStyle(StudioTheme.inkPrimary)
 
                         if isModerator {
-                            Text("CHAIR")
+                            Text(isCoordinator ? "COORDINATOR" : "CHAIR")
                                 .font(.system(size: 8.5, weight: .heavy, design: .rounded))
                                 .tracking(0.6)
-                                .foregroundStyle(StudioTheme.brassBright)
+                                .foregroundStyle(isCoordinator ? StudioTheme.emerald : StudioTheme.brassBright)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
-                                .background(Capsule().fill(StudioTheme.brass.opacity(0.18)))
+                                .background(Capsule().fill((isCoordinator ? StudioTheme.emerald : StudioTheme.brass).opacity(0.18)))
+                        }
+                        if isEphemeralSession {
+                            Text("SESSION")
+                                .font(.system(size: 8, weight: .heavy, design: .rounded))
+                                .tracking(0.5)
+                                .foregroundStyle(StudioTheme.sky)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(StudioTheme.sky.opacity(0.16)))
                         }
                         if isAuditor {
                             Text("AUDITOR")
@@ -427,6 +495,14 @@ struct CouncilSeatCard: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .contextMenu {
+            if let onSaveToRoster {
+                Button {
+                    onSaveToRoster()
+                } label: {
+                    Label("Save \(persona.name) to Permanent Roster", systemImage: "plus.circle.fill")
+                }
+                Divider()
+            }
             if let onToggleSpecialty {
                 Section("Choose \(persona.name) For… (Task Routing Signals)") {
                     ForEach(PersonaSpecialty.presets) { spec in
@@ -496,86 +572,195 @@ struct LineupQuickPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Council Presets")
-                .font(.system(size: 13, weight: .bold, design: .serif))
-                .foregroundStyle(StudioTheme.inkPrimary)
+            // Mode Switcher: Manual Panel vs Coordinator-Led Dynamic Team
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Team Assembly Mode")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(StudioTheme.inkSecondary)
 
-            ForEach(model.presets) { preset in
-                let isSelected = session.moderatorID == preset.moderatorID && session.debaterIDs == preset.debaterIDs
-                Button {
-                    model.applyPresetToCurrentSession(preset)
-                    model.showingLineupPopover = false
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: preset.iconSymbol)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(isSelected ? StudioTheme.brassBright : StudioTheme.inkSecondary)
-                            .frame(width: 26)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.name)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(StudioTheme.inkPrimary)
-                            Text(preset.subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(StudioTheme.inkMuted)
-                                .lineLimit(1)
+                HStack(spacing: 6) {
+                    ForEach(TeamAssemblyMode.allCases) { assemblyMode in
+                        let active = session.activeTeamAssemblyMode == assemblyMode
+                        Button {
+                            model.setCurrentSessionTeamAssemblyMode(assemblyMode)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: assemblyMode.symbolName)
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(assemblyMode.displayName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .foregroundStyle(active ? StudioTheme.inkPrimary : StudioTheme.inkMuted)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(active
+                                          ? (assemblyMode == .coordinatorLed ? StudioTheme.emerald.opacity(0.20) : StudioTheme.brass.opacity(0.20))
+                                          : Color.white.opacity(0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(active
+                                                  ? (assemblyMode == .coordinatorLed ? StudioTheme.emerald.opacity(0.55) : StudioTheme.brass.opacity(0.55))
+                                                  : Color.white.opacity(0.08),
+                                                  lineWidth: 1)
+                            )
                         }
-                        Spacer()
-                        if isSelected {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(StudioTheme.emerald)
-                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(9)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isSelected ? StudioTheme.brass.opacity(0.12) : Color.white.opacity(0.04))
-                    )
                 }
-                .buttonStyle(.plain)
             }
 
             Divider().overlay(Color.white.opacity(0.08))
 
-            Text("Toggle Seated Debaters")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(StudioTheme.inkSecondary)
-
-            let allDebaters = model.personas.filter { $0.role == .debater }
-            ForEach(allDebaters) { debater in
-                let seated = session.debaterIDs.contains(debater.id)
-                Button {
-                    var next = session.debaterIDs
-                    if seated {
-                        if next.count > 2 {
-                            next.removeAll { $0 == debater.id }
-                        }
-                    } else {
-                        next.append(debater.id)
-                    }
-                    model.updateCurrentSessionLineup(moderatorID: session.moderatorID, debaterIDs: next)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: seated ? "checkmark.square.fill" : "square")
-                            .foregroundStyle(seated ? Color(hex: debater.accentHex) : StudioTheme.inkMuted)
-                        Text(debater.name)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(StudioTheme.inkPrimary)
-                        Text("· \(debater.title)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(StudioTheme.inkMuted)
-                        Spacer()
-                        Text(debater.provider.shortName)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Color(hex: debater.provider.brandHex))
-                    }
-                    .padding(.vertical, 3)
+            if session.isCoordinatorLed {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Choose Coordinator Persona")
+                        .font(.system(size: 13, weight: .bold, design: .serif))
+                        .foregroundStyle(StudioTheme.inkPrimary)
+                    Text("Pick any persona to lead this session. They will recruit existing personas and create bespoke specialists for your prompt, then pause for your approval.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain)
+
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(model.personas) { candidate in
+                            let isSelected = session.moderatorID == candidate.id
+                            Button {
+                                model.setCurrentSessionCoordinator(candidate.id)
+                                model.showingLineupPopover = false
+                            } label: {
+                                HStack(spacing: 9) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color(hex: candidate.accentHex).opacity(0.22))
+                                            .frame(width: 26, height: 26)
+                                        Image(systemName: candidate.avatarSymbol)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(Color(hex: candidate.accentHex))
+                                    }
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        HStack(spacing: 5) {
+                                            Text(candidate.name)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundStyle(StudioTheme.inkPrimary)
+                                            Text("· \(candidate.title)")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(StudioTheme.inkMuted)
+                                                .lineLimit(1)
+                                        }
+                                        Text("\(candidate.provider.shortName) · \(model.displayLabel(for: candidate.provider, modelID: candidate.modelID))")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(StudioTheme.inkMuted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(StudioTheme.emerald)
+                                    }
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(isSelected ? StudioTheme.emerald.opacity(0.13) : Color.white.opacity(0.035))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(isSelected ? StudioTheme.emerald.opacity(0.45) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 340)
+            } else {
+                Text("Council Presets")
+                    .font(.system(size: 13, weight: .bold, design: .serif))
+                    .foregroundStyle(StudioTheme.inkPrimary)
+
+                ForEach(model.presets) { preset in
+                    let isSelected = session.moderatorID == preset.moderatorID && session.debaterIDs == preset.debaterIDs
+                    Button {
+                        model.applyPresetToCurrentSession(preset)
+                        model.showingLineupPopover = false
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: preset.iconSymbol)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(isSelected ? StudioTheme.brassBright : StudioTheme.inkSecondary)
+                                .frame(width: 26)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.name)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(StudioTheme.inkPrimary)
+                                Text(preset.subtitle)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(StudioTheme.inkMuted)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(StudioTheme.emerald)
+                            }
+                        }
+                        .padding(9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isSelected ? StudioTheme.brass.opacity(0.12) : Color.white.opacity(0.04))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                Text("Toggle Seated Debaters")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(StudioTheme.inkSecondary)
+
+                let allDebaters = model.personas.filter { $0.role == .debater }
+                ForEach(allDebaters) { debater in
+                    let seated = session.debaterIDs.contains(debater.id)
+                    Button {
+                        var next = session.debaterIDs
+                        if seated {
+                            if next.count > 2 {
+                                next.removeAll { $0 == debater.id }
+                            }
+                        } else {
+                            next.append(debater.id)
+                        }
+                        model.updateCurrentSessionLineup(moderatorID: session.moderatorID, debaterIDs: next)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: seated ? "checkmark.square.fill" : "square")
+                                .foregroundStyle(seated ? Color(hex: debater.accentHex) : StudioTheme.inkMuted)
+                            Text(debater.name)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(StudioTheme.inkPrimary)
+                            Text("· \(debater.title)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(StudioTheme.inkMuted)
+                            Spacer()
+                            Text(debater.provider.shortName)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(Color(hex: debater.provider.brandHex))
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(16)
-        .frame(width: 340)
+        .frame(width: 360)
         .background(StudioTheme.cardSurface)
     }
 }

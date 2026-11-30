@@ -1484,4 +1484,215 @@ final class CosignCoreTests: XCTestCase {
         let upgradedCustom = try XCTUnwrap(upgraded.first { $0.id == customPersona.id })
         XCTAssertTrue(upgradedCustom.debateStyle.contains(DefaultRoster.plainLanguageDebateRule))
     }
+
+    func testCoordinatorLedTeamAssemblyApprovalRevisionAndMidSessionSummoning() async throws {
+        // Pick a non-moderator persona (Marcus) as Coordinator to prove ANY persona can coordinate!
+        let coordinator = DefaultRoster.personas.first { $0.id == DefaultRoster.marcusID }!
+        let allPersonas = DefaultRoster.personas
+        let catalog = AvailableModelCatalog(readyProviders: [.claude, .codex, .agy])
+
+        let assemblyCount = LockedBox<Int>(0)
+        let r2Speakers = LockedBox<[String]>([])
+
+        let runner = FakeModelRunner { req in
+            if req.systemPrompt.contains("YOUR MISSION — ASSEMBLE THE OPTIMAL TEAM") {
+                let n = assemblyCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if n == 1 {
+                    return ModelCallResponse(rawText: """
+                    {
+                      "session_title": "SQLite Sync Architecture",
+                      "spoken_summary": "I assembled Sable from your roster and created Kira for storage internals.",
+                      "team_rationale": "Combines adversarial review with deep SQLite WAL expertise.",
+                      "selected_personas": [
+                        { "name": "Sable", "rationale": "Finds edge-case failure modes and weak assumptions." }
+                      ],
+                      "created_personas": [
+                        {
+                          "name": "Kira",
+                          "title": "The Storage Internals Specialist",
+                          "tagline": "Deep SQLite WAL and crash-recovery specialist.",
+                          "personality": "Focuses on durability, fsync guarantees, and lock contention.",
+                          "debate_style": "Direct, quantitative, and literal.",
+                          "provider": "claude",
+                          "model_id": "claude-opus-5-5",
+                          "effort": "high",
+                          "task_specialties": ["Systems & Backend"],
+                          "rationale": "Owns SQLite locking and WAL durability analysis."
+                        }
+                      ]
+                    }
+                    """, durationMs: 42)
+                } else {
+                    XCTAssertTrue(req.systemPrompt.contains("Add a UX person too"))
+                    return ModelCallResponse(rawText: """
+                    {
+                      "session_title": "SQLite Sync Architecture",
+                      "spoken_summary": "I added Lyra for UX alongside Sable and Kira.",
+                      "team_rationale": "Covers storage internals, failure auditing, and user-facing sync states.",
+                      "selected_personas": [
+                        { "name": "Sable", "rationale": "Finds failure modes." },
+                        { "name": "Lyra", "rationale": "Owns user-facing conflict resolution UX." }
+                      ],
+                      "created_personas": [
+                        {
+                          "name": "Kira",
+                          "title": "The Storage Internals Specialist",
+                          "tagline": "Deep SQLite WAL specialist.",
+                          "personality": "Focuses on durability and lock contention.",
+                          "debate_style": "Direct and literal.",
+                          "provider": "agy",
+                          "model_id": "gemini-4-neon-high",
+                          "effort": "high",
+                          "task_specialties": ["Systems & Backend"],
+                          "rationale": "Owns SQLite locking and WAL durability."
+                        }
+                      ]
+                    }
+                    """, durationMs: 42)
+                }
+            }
+
+            if req.systemPrompt.contains("YOUR TASK — DIRECT THE FLOOR") {
+                // Mid-session summon during Chair Floor Direction after Round 1!
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "moderating",
+                  "spoken_take": "Kira and Sable disagree on encryption overhead, so I am bringing in Devon to evaluate SQLCipher performance.",
+                  "supporting_notes": "Encryption overhead emerged as a new technical domain.",
+                  "key_points": ["Resolve WAL encryption cost"],
+                  "summon_persona": {
+                    "rationale": "Evaluates SQLCipher encryption throughput and key derivation.",
+                    "create": {
+                      "name": "Devon",
+                      "title": "The Cryptography Engineer",
+                      "tagline": "Local-first encryption and key management specialist.",
+                      "personality": "Measures real cipher overhead and key rotation risks.",
+                      "debate_style": "Literal and measurement-driven.",
+                      "provider": "codex",
+                      "model_id": "gpt-6.2-sol",
+                      "effort": "high"
+                    }
+                  }
+                }
+                """, durationMs: 42)
+            }
+
+            if req.systemPrompt.contains("CO-SIGNED VERDICT") || req.systemPrompt.contains("YOUR TASK — FINAL VERDICT") {
+                return ModelCallResponse(rawText: """
+                {
+                  "headline": "Use WAL Mode with Batched Sync",
+                  "spoken_verdict": "The team agrees on SQLite WAL mode with batched encrypted sync.",
+                  "recommendation": "Use WAL mode and SQLCipher with background checkpointing.",
+                  "action_steps": ["Enable WAL", "Add batched sync worker"],
+                  "key_tradeoffs": ["Slight CPU overhead for encryption"],
+                  "cosigned_by": ["Sable", "Kira", "Devon"],
+                  "dissents": []
+                }
+                """, durationMs: 42)
+            }
+
+            if req.systemPrompt.contains("Round 2") {
+                if let firstLine = req.systemPrompt.split(separator: "\n").first {
+                    r2Speakers.withLock { $0.append(String(firstLine)) }
+                }
+            }
+
+            return ModelCallResponse(rawText: """
+            {
+              "stance": "building",
+              "spoken_take": "I support WAL mode with explicit write batching and durability tests.",
+              "supporting_notes": "Checked write contention.",
+              "key_points": ["Use WAL mode"]
+            }
+            """, durationMs: 42)
+        }
+
+        let orchestrator = DebateOrchestrator(runner: runner)
+        let initialSession = DebateSession(
+            moderatorID: coordinator.id,
+            debaterIDs: [],
+            maxRebuttalRounds: 1,
+            mode: .debate,
+            teamAssemblyMode: .coordinatorLed
+        )
+
+        // Step 1: Submit prompt -> Coordinator proposes team & pauses at awaitingTeamApproval
+        let proposedSession = try await orchestrator.submitUserMessage(
+            text: "Design a local-first SQLite sync engine for macOS.",
+            into: initialSession,
+            moderator: coordinator,
+            debaters: [],
+            allPersonas: allPersonas,
+            modelCatalog: catalog,
+            skipInterview: true
+        ) { _ in }
+
+        XCTAssertEqual(proposedSession.stage, .awaitingTeamApproval)
+        let firstProposal = try XCTUnwrap(proposedSession.entries.compactMap { entry -> TeamProposal? in
+            if case .teamProposal(let p) = entry { return p }
+            return nil
+        }.first)
+        XCTAssertEqual(firstProposal.members.count, 2)
+        XCTAssertEqual(firstProposal.members[0].isNewlyCreated, false)
+        XCTAssertEqual(firstProposal.members[1].isNewlyCreated, true)
+        XCTAssertTrue(firstProposal.members[1].persona.isEphemeral)
+        XCTAssertTrue(firstProposal.members[1].persona.debateStyle.contains(DefaultRoster.plainLanguageDebateRule))
+
+        // Step 2: Revise team proposal with user feedback
+        let revisedSession = try await orchestrator.reviseTeamProposal(
+            proposalID: firstProposal.id,
+            revisionNote: "Add a UX person too",
+            into: proposedSession,
+            moderator: coordinator,
+            allPersonas: allPersonas,
+            modelCatalog: catalog
+        ) { _ in }
+
+        XCTAssertEqual(revisedSession.stage, .awaitingTeamApproval)
+        let proposals = revisedSession.entries.compactMap { entry -> TeamProposal? in
+            if case .teamProposal(let p) = entry { return p }
+            return nil
+        }
+        XCTAssertEqual(proposals.count, 2)
+        XCTAssertTrue(proposals[0].isRevised)
+        XCTAssertEqual(proposals[1].members.count, 3)
+
+        // Step 3: User drops Lyra before approving, then approves -> runs Debate + mid-session summons Devon!
+        var editedMembers = proposals[1].members
+        if let lyraIdx = editedMembers.firstIndex(where: { $0.persona.name == "Lyra" }) {
+            editedMembers[lyraIdx].isIncluded = false
+        }
+
+        let completed = try await orchestrator.approveTeamProposal(
+            proposalID: proposals[1].id,
+            approvedMembers: editedMembers,
+            into: revisedSession,
+            moderator: coordinator,
+            allPersonas: allPersonas,
+            modelCatalog: catalog
+        ) { _ in }
+
+        XCTAssertEqual(completed.stage, .completed)
+        // Session should now have 2 ephemeral personas: Kira (from approval) + Devon (mid-session summoned)!
+        XCTAssertEqual(completed.ephemeralPersonas.count, 2)
+        XCTAssertTrue(completed.ephemeralPersonas.contains(where: { $0.name == "Kira" }))
+        XCTAssertTrue(completed.ephemeralPersonas.contains(where: { $0.name == "Devon" }))
+
+        let summons = completed.entries.compactMap { entry -> MidSessionSummon? in
+            if case .specialistSummoned(let s) = entry { return s }
+            return nil
+        }
+        XCTAssertEqual(summons.count, 1)
+        XCTAssertEqual(summons.first?.persona.name, "Devon")
+
+        // Verify Devon actually got a speaking turn in Round 2 after being summoned!
+        let round2Turns = completed.entries.compactMap { entry -> DebateTurn? in
+            if case .turn(let t) = entry, t.roundNumber == 2 { return t }
+            return nil
+        }
+        XCTAssertTrue(round2Turns.contains(where: { $0.personaName == "Devon" }))
+    }
 }

@@ -246,6 +246,12 @@ public struct Persona: Identifiable, Codable, Hashable, Sendable {
     public var customVoicePath: String?
     public var voiceExaggeration: Double
     public var isBuiltIn: Bool
+    /// True when this persona was dynamically created by a Coordinator for a single session (can be promoted to the permanent roster).
+    public var isSessionEphemeral: Bool?
+
+    public var isEphemeral: Bool {
+        isSessionEphemeral == true
+    }
 
     public init(
         id: UUID = UUID(),
@@ -265,7 +271,8 @@ public struct Persona: Identifiable, Codable, Hashable, Sendable {
         voicePresetID: String,
         customVoicePath: String? = nil,
         voiceExaggeration: Double = 0.45,
-        isBuiltIn: Bool = false
+        isBuiltIn: Bool = false,
+        isSessionEphemeral: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -286,6 +293,7 @@ public struct Persona: Identifiable, Codable, Hashable, Sendable {
         self.customVoicePath = customVoicePath
         self.voiceExaggeration = voiceExaggeration
         self.isBuiltIn = isBuiltIn
+        self.isSessionEphemeral = (isSessionEphemeral == true) ? true : nil
     }
 
     public var activeSpecialties: [String] {
@@ -1061,9 +1069,177 @@ public struct RoundBanner: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+public enum TeamAssemblyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case manual
+    case coordinatorLed
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .manual: return "Manual Panel"
+        case .coordinatorLed: return "Coordinator-Led"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .manual: return "Manual"
+        case .coordinatorLed: return "Auto-Team"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .manual: return "person.3.sequence.fill"
+        case .coordinatorLed: return "wand.and.stars"
+        }
+    }
+}
+
+public enum TeamAssemblyPolicy {
+    /// Silent runaway circuit-breaker against malformed/hallucinated huge JSON rosters; never presented as a rigid target.
+    public static let safetyMaxTeamSize: Int = 12
+}
+
+public struct AvailableModelCatalog: Sendable {
+    public var readyProviders: [AIProvider]
+    public var modelsByProvider: [AIProvider: [DiscoveredModel]]
+
+    public init(
+        readyProviders: [AIProvider] = [.claude, .codex, .agy],
+        modelsByProvider: [AIProvider: [DiscoveredModel]] = [:]
+    ) {
+        self.readyProviders = readyProviders.isEmpty ? [.claude, .codex, .agy] : readyProviders
+        self.modelsByProvider = modelsByProvider
+    }
+
+    public func topModel(for provider: AIProvider) -> DiscoveredModel? {
+        if let discovered = modelsByProvider[provider], let first = discovered.first {
+            return first
+        }
+        switch provider {
+        case .claude: return ModelDiscoveryService.fallbackClaudeModels.first
+        case .codex: return ModelDiscoveryService.fallbackCodexModels.first
+        case .agy: return ModelDiscoveryService.fallbackAGYModels.first
+        case .openrouter: return ModelDiscoveryService.fallbackOpenRouterModels.first
+        }
+    }
+
+    public func models(for provider: AIProvider) -> [DiscoveredModel] {
+        if let discovered = modelsByProvider[provider], !discovered.isEmpty {
+            return discovered
+        }
+        switch provider {
+        case .claude: return ModelDiscoveryService.fallbackClaudeModels
+        case .codex: return ModelDiscoveryService.fallbackCodexModels
+        case .agy: return ModelDiscoveryService.fallbackAGYModels
+        case .openrouter: return ModelDiscoveryService.fallbackOpenRouterModels
+        }
+    }
+
+    public func promptDescription() -> String {
+        var lines: [String] = []
+        for provider in readyProviders {
+            let top = models(for: provider).prefix(4).map { "`\($0.id)` (\($0.displayName))" }.joined(separator: ", ")
+            lines.append("- `\(provider.rawValue)` (\(provider.displayName)): \(top)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+public struct TeamProposalMember: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var persona: Persona
+    public var isNewlyCreated: Bool
+    public var rationale: String
+    public var isIncluded: Bool
+
+    public init(
+        id: UUID = UUID(),
+        persona: Persona,
+        isNewlyCreated: Bool,
+        rationale: String,
+        isIncluded: Bool = true
+    ) {
+        self.id = id
+        self.persona = persona
+        self.isNewlyCreated = isNewlyCreated
+        self.rationale = rationale
+        self.isIncluded = isIncluded
+    }
+}
+
+public struct TeamProposal: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var coordinatorID: UUID
+    public var coordinatorName: String
+    public var coordinatorAccentHex: String
+    public var spokenSummary: String
+    public var teamRationale: String
+    public var members: [TeamProposalMember]
+    public var isApproved: Bool
+    public var isRevised: Bool
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        coordinatorID: UUID,
+        coordinatorName: String,
+        coordinatorAccentHex: String,
+        spokenSummary: String,
+        teamRationale: String,
+        members: [TeamProposalMember],
+        isApproved: Bool = false,
+        isRevised: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.coordinatorID = coordinatorID
+        self.coordinatorName = coordinatorName
+        self.coordinatorAccentHex = coordinatorAccentHex
+        self.spokenSummary = spokenSummary
+        self.teamRationale = teamRationale
+        self.members = members
+        self.isApproved = isApproved
+        self.isRevised = isRevised
+        self.createdAt = createdAt
+    }
+}
+
+public struct MidSessionSummon: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var coordinatorName: String
+    public var persona: Persona
+    public var isNewlyCreated: Bool
+    public var rationale: String
+    public var phaseLabel: String
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        coordinatorName: String,
+        persona: Persona,
+        isNewlyCreated: Bool,
+        rationale: String,
+        phaseLabel: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.coordinatorName = coordinatorName
+        self.persona = persona
+        self.isNewlyCreated = isNewlyCreated
+        self.rationale = rationale
+        self.phaseLabel = phaseLabel
+        self.createdAt = createdAt
+    }
+}
+
 public enum TimelineEntry: Identifiable, Codable, Hashable, Sendable {
     case userPrompt(UserPromptMessage)
     case interview(InterviewExchange)
+    case teamProposal(TeamProposal)
+    case specialistSummoned(MidSessionSummon)
     case roundBanner(RoundBanner)
     case turn(DebateTurn)
     case verdict(CosignVerdict)
@@ -1073,6 +1249,8 @@ public enum TimelineEntry: Identifiable, Codable, Hashable, Sendable {
         switch self {
         case .userPrompt(let msg): return msg.id
         case .interview(let ex): return ex.id
+        case .teamProposal(let proposal): return proposal.id
+        case .specialistSummoned(let summon): return summon.id
         case .roundBanner(let b): return b.id
         case .turn(let t): return t.id
         case .verdict(let v): return v.id
@@ -1085,6 +1263,8 @@ public enum SessionStage: String, Codable, Sendable {
     case idle
     case scanningIntake
     case awaitingInterviewAnswers
+    case assemblingTeam
+    case awaitingTeamApproval
     case debating
     case synthesizingVerdict
     case executingPlan
@@ -1095,7 +1275,7 @@ public enum SessionStage: String, Codable, Sendable {
 
     public var isBusy: Bool {
         switch self {
-        case .scanningIntake, .debating, .synthesizingVerdict, .executingPlan, .verifyingBuild:
+        case .scanningIntake, .assemblingTeam, .debating, .synthesizingVerdict, .executingPlan, .verifyingBuild:
             return true
         default:
             return false
@@ -1143,6 +1323,10 @@ public struct DebateSession: Identifiable, Codable, Hashable, Sendable {
     public var allowWebSearch: Bool
     /// Session workflow mode (`debate` vs `build`). Nil on legacy v1.0.x sessions defaults to `.debate`.
     public var mode: CouncilMode?
+    /// Whether the user manually selected the panel or chose a Coordinator to assemble/create the team dynamically.
+    public var teamAssemblyMode: TeamAssemblyMode?
+    /// Ephemeral specialist personas dynamically created by the Coordinator for this session.
+    public var sessionPersonas: [Persona]?
     /// True once the user explicitly selected or created a project build folder for this session.
     public var hasExplicitBuildFolder: Bool?
     /// Per-session toggle for running an independent Completeness Reviewer loop at the end of a Build until 100% done (or justified blocker).
@@ -1158,6 +1342,28 @@ public struct DebateSession: Identifiable, Codable, Hashable, Sendable {
 
     public var activeMode: CouncilMode {
         mode ?? .debate
+    }
+
+    public var activeTeamAssemblyMode: TeamAssemblyMode {
+        teamAssemblyMode ?? .manual
+    }
+
+    public var isCoordinatorLed: Bool {
+        activeTeamAssemblyMode == .coordinatorLed
+    }
+
+    public var ephemeralPersonas: [Persona] {
+        sessionPersonas ?? []
+    }
+
+    public mutating func upsertSessionPersona(_ persona: Persona) {
+        var list = sessionPersonas ?? []
+        if let idx = list.firstIndex(where: { $0.id == persona.id }) {
+            list[idx] = persona
+        } else {
+            list.append(persona)
+        }
+        sessionPersonas = list
     }
 
     public var runsUntilConsensus: Bool {
@@ -1187,6 +1393,8 @@ public struct DebateSession: Identifiable, Codable, Hashable, Sendable {
         maxRebuttalRounds: Int = 2,
         allowWebSearch: Bool = true,
         mode: CouncilMode? = .debate,
+        teamAssemblyMode: TeamAssemblyMode? = nil,
+        sessionPersonas: [Persona]? = nil,
         hasExplicitBuildFolder: Bool? = nil,
         completenessReviewEnabled: Bool? = false,
         completenessReviewerID: UUID? = DefaultRoster.wardenID,
@@ -1204,6 +1412,8 @@ public struct DebateSession: Identifiable, Codable, Hashable, Sendable {
         self.maxRebuttalRounds = maxRebuttalRounds
         self.allowWebSearch = allowWebSearch
         self.mode = mode
+        self.teamAssemblyMode = teamAssemblyMode
+        self.sessionPersonas = (sessionPersonas?.isEmpty == true) ? nil : sessionPersonas
         self.hasExplicitBuildFolder = hasExplicitBuildFolder
         self.completenessReviewEnabled = completenessReviewEnabled
         self.completenessReviewerID = completenessReviewerID
