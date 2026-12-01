@@ -658,15 +658,20 @@ public enum DebatePrompts {
 
         YOUR TASK — STEER THE CONVERSATION IMMEDIATELY:
         1. Treat the user's steering comment(s) as active instructions and constraints for the rest of this session.
-        2. In `spoken_take` (2-4 warm, clear, literal spoken sentences), confirm the user's new instruction aloud and tell \(names) exactly what changes in the discussion right now.
-        3. If the user's steering asks a specific question or raises an issue that ONE seated panelist should answer immediately next, set `target_persona` to their exact first name and put a 1-sentence literal question for them in `direct_question_for_peer` (otherwise leave both as "").
-        4. \(roundGuidance)
+        2. Respond quickly from the existing conversation transcript — do NOT run slow repository inspections or extra tool calls.
+        3. If the user is asking to stop, wrap up, finish now, or just give a final summary / TL;DR immediately:
+           - Set `stop_and_wrap_up` to `true`, set `needs_extra_round` to `false`, and leave `target_persona` and `direct_question_for_peer` empty.
+           - Put the concise final summary / answer directly in `spoken_take` (and details in `supporting_notes`).
+        4. Otherwise, in `spoken_take` (2-4 warm, clear, literal spoken sentences), confirm the user's new instruction aloud and tell \(names) exactly what changes in the discussion right now.
+        5. If the user's steering asks a specific question or raises an issue that ONE seated panelist should answer immediately next, set `target_persona` to their exact first name and put a 1-sentence literal question for them in `direct_question_for_peer` (otherwise leave both as "").
+        6. \(roundGuidance)
 
         \(expressiveVoiceGuidance)
 
         Return ONLY valid JSON:
         {
           "stance": "moderating",
+          "stop_and_wrap_up": false,
           "target_persona": "",
           "spoken_take": "2-4 warm, literal spoken sentences confirming the user's steering instruction and directing the panelists.",
           "direct_question_for_peer": "",
@@ -1148,7 +1153,8 @@ public enum DebatePrompts {
            - Assets, scripts, or components staged on disk but left `null`, unconnected, or unreachable in actual scenes, entrypoints, or build scripts.
            - `TODO`, `FIXME`, `NotImplemented`, incomplete handlers, missing controls/keybindings, missing first-run onboarding/UX instructions, or unbuilt final artifacts/apps.
            - Any requirement from the user's prompt or team blueprint that was skipped or reduced in scope.
-        3. EVALUATING TEAM BLOCKER REASONS:
+        3. EVALUATING TEAM BLOCKER REASONS & USER STOP/WRAP-UP DIRECTIVES:
+           - If the user explicitly asked to stop, wrap up, do no more rounds/edits, or just summarize the current state, ALWAYS obey the user immediately: record any unfinished items in `accepted_blockers` (noting they were stopped at the user's request), leave `missing_items` completely empty `[]`, and set `is_complete` to `true` so the run finishes cleanly!
            - If the team explicitly provided a concrete, legitimate technical or external blocker for a specific item (e.g. missing external hardware, unavailable third-party credentials, or hard OS/engine limitation that genuinely cannot be solved locally), verify the claim and, if truthful, record it in `accepted_blockers` rather than `missing_items`.
            - REJECT weak excuses ("kept a placeholder for now", "deferred to Phase 2", "ran out of time", "tests already pass")—put those directly into `missing_items`!
         4. Set `is_complete` to `true` (and `completeness_percent` to `100` or the full solvable maximum) ONLY when `missing_items` is completely empty! Otherwise set `is_complete` to `false` and list every concrete gap in `missing_items` with exact file paths and what must be built/connected so \(moderatorName) can assign it back to the team.
@@ -1198,7 +1204,8 @@ public enum DebatePrompts {
         \(bullets)
 
         YOUR TASK — DISPATCH SURGICAL REMEDIATION WORKSTREAMS (PARALLEL WAVES):
-        1. Divide EVERY single item above into **1 to 6 scoped `execution_assignments`** across (\(roster)), organized into **Parallel Waves (`"wave": 1`, `"wave": 2`, ...)**:
+        0. FIRST CHECK FOR USER WRAP-UP / STOP DIRECTIVES: If the user asked to stop, wrap up, do no further edits, or just give a summary/TL;DR, obey immediately — set `"stop_and_wrap_up": true`, return `"execution_assignments": []`, and deliver the concise summary directly in `spoken_take` (and `supporting_notes`).
+        1. Otherwise, divide EVERY single item above into **1 to 6 scoped `execution_assignments`** across (\(roster)), organized into **Parallel Waves (`"wave": 1`, `"wave": 2`, ...)**:
            - Put independent fixes/implementations modifying non-overlapping `target_scope` files into `"wave": 1` so multiple personas fix missed items **in parallel** (each free to spawn sub-agents within its scope)!
            - Put dependent integration, final app packaging, or full suite verification in `"wave": 2` if needed.
         2. If—and ONLY if—a specific item genuinely CANNOT be solved locally due to a verified external/environmental blocker, assign an engineer to verify and document the exact technical proof in `unresolvable_reasons` (never use excuses for solvable engineering/integration work!).
@@ -1208,6 +1215,7 @@ public enum DebatePrompts {
         Return ONLY valid JSON:
         {
           "stance": "moderating",
+          "stop_and_wrap_up": false,
           "spoken_take": "2-3 decisive, literal spoken sentences assigning the team in parallel waves to complete every missing item \(reviewerName) identified.",
           "supporting_notes": "How the remaining items are divided across parallel & dependent workstreams.",
           "key_points": ["Remediation Pass \(iteration)"],
@@ -1289,8 +1297,6 @@ public enum DebatePrompts {
 
         \(specialistRoutingBlock([moderator] + debaters))
 
-        \(workspaceToolsBlock(workspacePath: workspacePath, toolsEnabled: true, allowWrites: false))
-
         LIVE USER STEERING DIRECTIVE (READ AND APPLY IMMEDIATELY):
         The user just sent the following steering comment(s) directly to you while the build is in progress:
         \(steeringBlock)
@@ -1299,9 +1305,11 @@ public enum DebatePrompts {
         \(remainingBlock)
 
         YOUR TASK — UPDATE BUILD WORKSTREAMS FROM LIVE STEERING:
-        1. Inspect files in `\(workspacePath ?? ".")` if needed to check what has already been built.
-        2. In `spoken_take` (2-4 clear, decisive, literal spoken sentences), confirm the user's steering instruction and state how you are updating or adding workstreams for the team right now.
-        3. Return `execution_assignments` containing the complete updated list of remaining and newly requested workstreams that should execute next, organized into non-overlapping Parallel Waves (`"wave": 1`, `"wave": 2`, ...):
+        Respond FAST directly from the transcript above (do NOT run shell commands or file inspections).
+        1. If the user is asking to stop, wrap up, do no more rounds/edits, finish now, or just give a summary / TL;DR right now:
+           - Set `"stop_and_wrap_up": true` and `"execution_assignments": []`.
+           - Put the concise, complete final summary / TL;DR directly in `spoken_take` (and any structured bullets in `supporting_notes`) so the run finishes immediately with zero additional waves, QA passes, or completeness audits!
+        2. Otherwise, set `"stop_and_wrap_up": false`, confirm the user's steering instruction in `spoken_take` (2-4 clear, decisive, literal spoken sentences), and return `execution_assignments` containing the complete updated list of remaining and newly requested workstreams organized into non-overlapping Parallel Waves (`"wave": 1`, `"wave": 2`, ...):
            - Keep any remaining unexecuted workstreams that are still needed, modify any affected by the user's steering, remove any cancelled by the user's steering, and add new workstreams for any new changes requested by the user.
            - If no additional code or file edits are needed (for example, the user only clarified a reporting detail), return `[]` for `execution_assignments`.
 
@@ -1310,8 +1318,9 @@ public enum DebatePrompts {
         Return ONLY valid JSON:
         {
           "stance": "moderating",
-          "spoken_take": "2-4 decisive, literal spoken sentences confirming the user's steering instruction and assigning the updated workstreams.",
-          "supporting_notes": "How the remaining or new build waves were updated to satisfy the user's steering.",
+          "stop_and_wrap_up": false,
+          "spoken_take": "2-4 decisive, literal spoken sentences confirming the user's steering instruction and either summarizing the final state (if wrapping up) or assigning the updated workstreams.",
+          "supporting_notes": "Final summary (if wrapping up) or how the remaining/new build waves were updated to satisfy the user's steering.",
           "key_points": ["Live build steering applied"],
           "execution_assignments": [
             {

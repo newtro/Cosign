@@ -1695,4 +1695,230 @@ final class CosignCoreTests: XCTestCase {
         }
         XCTAssertTrue(round2Turns.contains(where: { $0.personaName == "Devon" }))
     }
+
+    func testLiveWrapUpSteeringPreemptsSlowWaveAndSkipsCompletenessLoop() async throws {
+        let personas = DefaultRoster.personas
+        let atlas = personas.first { $0.id == DefaultRoster.atlasID }!
+        let marcus = personas.first { $0.id == DefaultRoster.marcusID }!
+        let sable = personas.first { $0.id == DefaultRoster.sableID }!
+        let warden = personas.first { $0.id == DefaultRoster.wardenID }!
+        let debaters = [marcus, sable]
+        let inbox = SteeringInbox()
+        let qaOrAuditCalls = LockedBox<Int>(0)
+        let waveWasCancelled = LockedBox<Bool>(false)
+        let steerCallChecked = LockedBox<Bool>(false)
+        let tempBuildDir = FileManager.default.temporaryDirectory.appendingPathComponent("cosign-wrapup-steer-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempBuildDir) }
+
+        let runner = FakeModelRunner { req in
+            if req.systemPrompt.contains("BUILD MODE INTAKE") {
+                return ModelCallResponse(rawText: """
+                {"session_title": "Security Audit", "needs_interview": false, "spoken_intro": "", "questions": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ARCHITECTURE & WORKSTREAM HUDDLE") {
+                return ModelCallResponse(rawText: """
+                {"stance": "building", "spoken_take": "Audit ready.", "key_points": ["Audit"]}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("BUILD BLUEPRINT") {
+                return ModelCallResponse(rawText: """
+                {
+                  "headline": "Security Audit Plan",
+                  "spoken_verdict": "Marcus runs the audit wave.",
+                  "recommendation": "Run audit.",
+                  "action_steps": ["Audit files"],
+                  "cosigned_by": ["Marcus", "Sable"],
+                  "should_auto_execute": true,
+                  "execution_assignments": [
+                    {"assigned_to": "Marcus", "wave": 1, "task_instruction": "Run long audit", "target_scope": "audit.md"}
+                  ]
+                }
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ASSIGNED TASK") {
+                // Simulate user sending "no more, wrap it up" while a long-running worker is mid-execution!
+                Task {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    inbox.enqueue(UserPromptMessage(
+                        text: "no more, wrap it up",
+                        isSteering: true,
+                        steeredToPersonaName: atlas.name
+                    ))
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch is CancellationError {
+                    waveWasCancelled.withLock { $0 = true }
+                    throw ModelRunnerError.cancelled
+                }
+                return ModelCallResponse(rawText: """
+                {"stance": "executing", "spoken_take": "Finished slow task.", "key_points": []}
+                """, durationMs: 5000)
+            } else if req.systemPrompt.contains("UPDATE BUILD WORKSTREAMS FROM LIVE STEERING") {
+                // Live steering MUST be fast: closedBook + low effort + no web search!
+                XCTAssertEqual(req.toolPhase, .closedBook)
+                XCTAssertEqual(req.effort, .low)
+                XCTAssertFalse(req.allowWebSearch)
+                steerCallChecked.withLock { $0 = true }
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "moderating",
+                  "stop_and_wrap_up": true,
+                  "spoken_take": "Stopping immediately as requested. Here is the concise final summary of completed work.",
+                  "supporting_notes": "Wrapped up on user directive.",
+                  "key_points": ["Wrapped up immediately"],
+                  "execution_assignments": []
+                }
+                """, durationMs: 10)
+            } else if req.systemPrompt.contains("ADVERSARIAL QA") || req.systemPrompt.contains("COMPLETENESS REVIEWER") {
+                qaOrAuditCalls.withLock { $0 += 1 }
+                return ModelCallResponse(rawText: "{}", durationMs: 5)
+            }
+            return ModelCallResponse(rawText: "{}", durationMs: 5)
+        }
+
+        let started = ContinuousClock.now
+        let orchestrator = DebateOrchestrator(runner: runner)
+        let session = DebateSession(
+            moderatorID: atlas.id,
+            debaterIDs: debaters.map(\.id),
+            mode: .build,
+            hasExplicitBuildFolder: true,
+            completenessReviewEnabled: true,
+            completenessReviewerID: warden.id,
+            workspacePath: tempBuildDir.path
+        )
+
+        let finished = try await orchestrator.submitUserMessage(
+            text: "Audit the repo.",
+            into: session,
+            moderator: atlas,
+            debaters: debaters,
+            allPersonas: personas,
+            steeringInbox: inbox
+        ) { _ in }
+        let elapsed = started.duration(to: ContinuousClock.now)
+
+        XCTAssertEqual(finished.stage, .completed)
+        XCTAssertTrue(waveWasCancelled.withLock { $0 }, "Slow in-flight wave should be preempted immediately by wrap-up steering")
+        XCTAssertTrue(steerCallChecked.withLock { $0 }, "Chair should answer wrap-up steering via fast closedBook/low-effort call")
+        XCTAssertEqual(qaOrAuditCalls.withLock { $0 }, 0, "Zero QA Gate or Completeness Audit rounds should run after wrap-up steering")
+        XCTAssertLessThan(elapsed.components.seconds, 2, "Preemption + wrap-up should complete in under 2 seconds, not wait 5s for the worker")
+    }
+
+    func testCompletenessLoopStopsOnStagnationAndPostVerdictStopDoesNotLaunchHuddle() async throws {
+        let personas = DefaultRoster.personas
+        let atlas = personas.first { $0.id == DefaultRoster.atlasID }!
+        let marcus = personas.first { $0.id == DefaultRoster.marcusID }!
+        let sable = personas.first { $0.id == DefaultRoster.sableID }!
+        let warden = personas.first { $0.id == DefaultRoster.wardenID }!
+        let debaters = [marcus, sable]
+        let auditPasses = LockedBox<Int>(0)
+        let huddleCalls = LockedBox<Int>(0)
+        let tempBuildDir = FileManager.default.temporaryDirectory.appendingPathComponent("cosign-stagnation-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempBuildDir) }
+
+        let runner = FakeModelRunner { req in
+            if req.systemPrompt.contains("BUILD MODE INTAKE") {
+                return ModelCallResponse(rawText: """
+                {"session_title": "Stagnation Test", "needs_interview": false, "spoken_intro": "", "questions": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ARCHITECTURE & WORKSTREAM HUDDLE") {
+                huddleCalls.withLock { $0 += 1 }
+                return ModelCallResponse(rawText: """
+                {"stance": "building", "spoken_take": "Plan ready.", "key_points": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("BUILD BLUEPRINT") {
+                return ModelCallResponse(rawText: """
+                {
+                  "headline": "Audit Plan",
+                  "spoken_verdict": "Marcus runs audit.",
+                  "recommendation": "Run audit.",
+                  "action_steps": ["Audit"],
+                  "cosigned_by": ["Marcus", "Sable"],
+                  "should_auto_execute": true,
+                  "execution_assignments": [
+                    {"assigned_to": "Marcus", "wave": 1, "task_instruction": "Run audit", "target_scope": "audit.md"}
+                  ]
+                }
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ASSIGNED TASK") || req.systemPrompt.contains("COMPLETENESS REMEDIATION WORKSTREAM") {
+                return ModelCallResponse(rawText: """
+                {"stance": "executing", "spoken_take": "Done.", "key_points": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ADVERSARIAL QA") {
+                return ModelCallResponse(rawText: """
+                {"stance": "verifying", "verification_passed": true, "spoken_take": "QA done.", "issues_found": [], "key_points": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("INDEPENDENT COMPLETENESS REVIEWER") {
+                auditPasses.withLock { $0 += 1 }
+                // Always returns 81% with 6 identical gaps -> zero progress!
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "verifying",
+                  "is_complete": false,
+                  "completeness_percent": 81,
+                  "spoken_take": "Still at 81 percent with 6 gaps.",
+                  "missing_items": ["Gap 1", "Gap 2", "Gap 3", "Gap 4", "Gap 5", "Gap 6"],
+                  "accepted_blockers": [],
+                  "key_points": ["81%"]
+                }
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("COMPLETENESS REMEDIATION PASS") {
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "moderating",
+                  "stop_and_wrap_up": false,
+                  "spoken_take": "Marcus, check gaps.",
+                  "execution_assignments": [
+                    {"assigned_to": "Marcus", "wave": 1, "task_instruction": "Check gaps", "target_scope": "audit.md"}
+                  ]
+                }
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("UPDATE BUILD WORKSTREAMS FROM LIVE STEERING") {
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "moderating",
+                  "stop_and_wrap_up": true,
+                  "spoken_take": "Stopped. Here is the short summary.",
+                  "key_points": ["Summary"],
+                  "execution_assignments": []
+                }
+                """, durationMs: 5)
+            }
+            return ModelCallResponse(rawText: "{}", durationMs: 5)
+        }
+
+        let orchestrator = DebateOrchestrator(runner: runner)
+        let session = DebateSession(
+            moderatorID: atlas.id,
+            debaterIDs: debaters.map(\.id),
+            mode: .build,
+            hasExplicitBuildFolder: true,
+            completenessReviewEnabled: true,
+            completenessReviewerID: warden.id,
+            workspacePath: tempBuildDir.path
+        )
+
+        let finished = try await orchestrator.submitUserMessage(
+            text: "Run security audit.",
+            into: session,
+            moderator: atlas,
+            debaters: debaters,
+            allPersonas: personas
+        ) { _ in }
+
+        XCTAssertEqual(finished.stage, .completed)
+        XCTAssertEqual(auditPasses.withLock { $0 }, 2, "Stagnation circuit breaker should stop after Pass 2 with zero progress instead of spinning 6 passes")
+
+        let huddlesBeforeStop = huddleCalls.withLock { $0 }
+        let afterStop = try await orchestrator.submitUserMessage(
+            text: "you are in a loop STOP IMMEDIATLY",
+            into: finished,
+            moderator: atlas,
+            debaters: debaters,
+            allPersonas: personas
+        ) { _ in }
+
+        XCTAssertEqual(afterStop.stage, .completed)
+        XCTAssertEqual(huddleCalls.withLock { $0 }, huddlesBeforeStop, "Sending a stop/wrap-up message after a completed build must NOT launch a new Build Huddle")
+    }
 }

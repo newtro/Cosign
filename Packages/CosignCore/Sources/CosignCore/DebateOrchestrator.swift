@@ -52,6 +52,48 @@ public final class DebateOrchestrator: Sendable {
         return try await runner.call(req)
     }
 
+    private enum SteeringPreemptionMode: Sendable {
+        case anySteering
+        case wrapUpOnly
+    }
+
+    /// Races an in-flight model call against incoming live steering in `steeringInbox`.
+    /// When matching steering arrives before the model completes, cancels the in-flight call
+    /// (immediately terminating any active CLI subprocess) and returns `nil` so steering is applied right away.
+    private func callModelPreemptible(
+        _ request: ModelCallRequest,
+        in session: DebateSession,
+        steeringInbox: SteeringInbox?,
+        mode: SteeringPreemptionMode
+    ) async throws -> ModelCallResponse? {
+        guard let steeringInbox else {
+            return try await callModel(request, in: session)
+        }
+        let wrapUpOnly = (mode == .wrapUpOnly)
+        if wrapUpOnly ? steeringInbox.hasWrapUpPending : steeringInbox.hasPending {
+            return nil
+        }
+        var req = request
+        if req.imagePaths.isEmpty {
+            req.imagePaths = Self.activeImagePaths(in: session)
+        }
+        return try await withThrowingTaskGroup(of: ModelCallResponse?.self) { group in
+            group.addTask { [runner] in
+                try await runner.call(req)
+            }
+            group.addTask {
+                await steeringInbox.waitForSteering(wrapUpOnly: wrapUpOnly)
+                return nil
+            }
+            let first = try await group.next() ?? nil
+            group.cancelAll()
+            if Task.isCancelled {
+                throw ModelRunnerError.cancelled
+            }
+            return first
+        }
+    }
+
     public func submitUserMessage(
         text: String,
         attachments: [ChatImageAttachment] = [],
@@ -96,6 +138,57 @@ public final class DebateOrchestrator: Sendable {
                 steeringInbox: steeringInbox,
                 onEvent: onEvent
             )
+        }
+
+        // If a prior run already finished/cancelled and the user sends a stop / wrap-up / TL;DR message,
+        // respond immediately with a fast closed-book Chair summary instead of launching a new multi-agent huddle!
+        if hadPriorVerdict && UserPromptMessage.isWrapUpDirective(trimmed) {
+            session.stage = .synthesizingVerdict
+            await onEvent(.activeThinkersChanged(
+                [moderator.id],
+                statusLabel: "\(moderator.name) is wrapping up with a concise summary…"
+            ))
+            await onEvent(.sessionUpdated(session))
+
+            let summaryResp = try await callModel(ModelCallRequest(
+                provider: moderator.provider,
+                modelID: moderator.modelID,
+                effort: .low,
+                systemPrompt: DebatePrompts.buildLiveSteeringPrompt(
+                    moderator: moderator,
+                    debaters: debaters,
+                    steeringTexts: [trimmed],
+                    remainingAssignments: [],
+                    workspacePath: session.workspacePath
+                ),
+                userPrompt: buildTranscriptContext(for: session),
+                allowWebSearch: false,
+                toolPhase: .closedBook,
+                workspacePath: session.workspacePath,
+                openRouterAPIKey: openRouterKey
+            ), in: session)
+
+            let summaryTurn = parseDebateTurn(
+                raw: summaryResp.rawText,
+                durationMs: summaryResp.durationMs,
+                roundNumber: 99,
+                roundLabel: "Wrap-Up Summary",
+                persona: moderator,
+                modelLabel: modelLabels[moderator.modelID] ?? moderator.modelID,
+                defaultStance: .moderating
+            )
+            session.entries.append(.turn(summaryTurn))
+            session.stage = .completed
+            session.updatedAt = Date()
+            await onEvent(.activeThinkersChanged([], statusLabel: "Wrapped up per your direction"))
+            await onEvent(.sessionUpdated(session))
+            await onEvent(.enqueueSpeech(SpeechQueueItem(
+                id: summaryTurn.id,
+                persona: moderator,
+                spokenText: summaryTurn.spokenTake,
+                contextLabel: "Wrap-Up · \(moderator.name)"
+            )))
+            return session
         }
 
         // Step 1: Intake Scan & Optional Clarifying Interview
@@ -609,9 +702,13 @@ public final class DebateOrchestrator: Sendable {
         await onEvent(.sessionUpdated(session))
 
         let allCouncil = [moderator] + debaters
-        var initialFilesSummary: [String] = []
-        var initialHowToRun: String = ""
-        session = try await runExecutionWaves(
+        var filesSummary: [String] = []
+        var howToRun: String = ""
+        var verificationPassed = true
+        var verificationSummary = ""
+        var shouldWrapUp = false
+
+        let initialWaveOutcome = try await runExecutionWaves(
             waves: initialWaves,
             into: session,
             moderator: moderator,
@@ -625,114 +722,138 @@ public final class DebateOrchestrator: Sendable {
             modelLabels: modelLabels,
             openRouterKey: openRouterKey,
             steeringInbox: steeringInbox,
-            filesSummary: &initialFilesSummary,
-            howToRun: &initialHowToRun,
+            filesSummary: &filesSummary,
+            howToRun: &howToRun,
             onEvent: onEvent
         )
+        session = initialWaveOutcome.session
+        if initialWaveOutcome.shouldWrapUp {
+            shouldWrapUp = true
+            if let summary = initialWaveOutcome.wrapUpSummary, !summary.isEmpty {
+                verificationSummary = summary
+            }
+        }
 
         // --- ADVERSARIAL QA & VERIFICATION GATE ---
-        try Task.checkCancellation()
         let verifier = selectVerifier(from: debaters, fallback: moderator)
-        session.stage = .verifyingBuild
-        session.entries.append(.roundBanner(RoundBanner(
-            roundNumber: 99,
-            title: "Verification Gate · Build & Test QA",
-            subtitle: "\(verifier.name) is running builds, tests, and checking edge cases in \(folderName)"
-        )))
-        await onEvent(.activeThinkersChanged(
-            [verifier.id],
-            statusLabel: "\(verifier.name) is running build & verification checks in \(folderName)…"
-        ))
-        await onEvent(.sessionUpdated(session))
-
-        let qaContext = buildTranscriptContext(for: session)
-        let qaResp = try await callModel(ModelCallRequest(
-            provider: verifier.provider,
-            modelID: verifier.modelID,
-            effort: verifier.effort,
-            systemPrompt: DebatePrompts.buildVerificationGatePrompt(
-                verifier: verifier,
-                moderatorName: moderator.name,
-                workspacePath: targetFolder
-            ),
-            userPrompt: qaContext,
-            allowWebSearch: session.allowWebSearch,
-            toolPhase: .coordinatedReadWrite,
-            workspacePath: targetFolder,
-            openRouterAPIKey: openRouterKey
-        ), in: session)
-
-        let qaJSON = JSONExtractor.parseObject(qaResp.rawText)
-        var verificationPassed = (qaJSON?["verification_passed"] as? Bool) ?? true
-        let issuesFound = (qaJSON?["issues_found"] as? [String])?.filter { !$0.isEmpty } ?? []
-        var filesSummary = initialFilesSummary
-        for f in ((qaJSON?["files_summary"] as? [String])?.filter { !$0.isEmpty } ?? []) where !filesSummary.contains(f) {
-            filesSummary.append(f)
-        }
-        let qaRun = (qaJSON?["how_to_run"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var howToRun = qaRun.isEmpty ? initialHowToRun : qaRun
-
-        let qaTurn = parseDebateTurn(
-            raw: qaResp.rawText,
-            durationMs: qaResp.durationMs,
-            roundNumber: 99,
-            roundLabel: "QA Gate",
-            persona: verifier,
-            modelLabel: modelLabels[verifier.modelID] ?? verifier.modelID,
-            defaultStance: .verifying
-        )
-        var verificationSummary = qaTurn.spokenTake
-        session.entries.append(.turn(qaTurn))
-        session.updatedAt = Date()
-        await onEvent(.sessionUpdated(session))
-        await onEvent(.enqueueSpeech(SpeechQueueItem(
-            id: qaTurn.id,
-            persona: verifier,
-            spokenText: qaTurn.spokenTake,
-            contextLabel: "QA Gate · \(verifier.name)"
-        )))
-
-        // If user sent live steering during QA Gate, let Chair dispatch any steered workstreams immediately
-        if let steeringInbox, steeringInbox.hasPending {
-            let (steeredSession, didSteer, postQAWaves) = try await applyBuildSteeringIfNeeded(
-                steeringInbox: steeringInbox,
-                into: session,
-                moderator: moderator,
-                debaters: debaters,
-                remainingAssignments: [],
+        var issuesFound: [String] = []
+        if !shouldWrapUp {
+            try Task.checkCancellation()
+            session.stage = .verifyingBuild
+            session.entries.append(.roundBanner(RoundBanner(
                 roundNumber: 99,
-                targetFolder: targetFolder,
-                modelLabels: modelLabels,
-                openRouterKey: openRouterKey,
-                onEvent: onEvent
-            )
-            session = steeredSession
-            if didSteer && !postQAWaves.isEmpty {
-                session = try await runExecutionWaves(
-                    waves: postQAWaves,
+                title: "Verification Gate · Build & Test QA",
+                subtitle: "\(verifier.name) is running builds, tests, and checking edge cases in \(folderName)"
+            )))
+            await onEvent(.activeThinkersChanged(
+                [verifier.id],
+                statusLabel: "\(verifier.name) is running build & verification checks in \(folderName)…"
+            ))
+            await onEvent(.sessionUpdated(session))
+
+            let qaContext = buildTranscriptContext(for: session)
+            let qaRespOpt = try await callModelPreemptible(ModelCallRequest(
+                provider: verifier.provider,
+                modelID: verifier.modelID,
+                effort: verifier.effort,
+                systemPrompt: DebatePrompts.buildVerificationGatePrompt(
+                    verifier: verifier,
+                    moderatorName: moderator.name,
+                    workspacePath: targetFolder
+                ),
+                userPrompt: qaContext,
+                allowWebSearch: session.allowWebSearch,
+                toolPhase: .coordinatedReadWrite,
+                workspacePath: targetFolder,
+                openRouterAPIKey: openRouterKey
+            ), in: session, steeringInbox: steeringInbox, mode: .wrapUpOnly)
+
+            if let qaResp = qaRespOpt {
+                let qaJSON = JSONExtractor.parseObject(qaResp.rawText)
+                verificationPassed = (qaJSON?["verification_passed"] as? Bool) ?? true
+                issuesFound = (qaJSON?["issues_found"] as? [String])?.filter { !$0.isEmpty } ?? []
+                for f in ((qaJSON?["files_summary"] as? [String])?.filter { !$0.isEmpty } ?? []) where !filesSummary.contains(f) {
+                    filesSummary.append(f)
+                }
+                let qaRun = (qaJSON?["how_to_run"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !qaRun.isEmpty {
+                    howToRun = qaRun
+                }
+
+                let qaTurn = parseDebateTurn(
+                    raw: qaResp.rawText,
+                    durationMs: qaResp.durationMs,
+                    roundNumber: 99,
+                    roundLabel: "QA Gate",
+                    persona: verifier,
+                    modelLabel: modelLabels[verifier.modelID] ?? verifier.modelID,
+                    defaultStance: .verifying
+                )
+                verificationSummary = qaTurn.spokenTake
+                session.entries.append(.turn(qaTurn))
+                session.updatedAt = Date()
+                await onEvent(.sessionUpdated(session))
+                await onEvent(.enqueueSpeech(SpeechQueueItem(
+                    id: qaTurn.id,
+                    persona: verifier,
+                    spokenText: qaTurn.spokenTake,
+                    contextLabel: "QA Gate · \(verifier.name)"
+                )))
+            }
+
+            // If user sent live steering during QA Gate (including wrap-up preemption), let Chair handle it immediately
+            if let steeringInbox, steeringInbox.hasPending {
+                let (steeredSession, didSteer, wantsWrapUp, postQAWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
+                    steeringInbox: steeringInbox,
                     into: session,
                     moderator: moderator,
-                    allCouncil: allCouncil,
                     debaters: debaters,
-                    excludingBuilder: nil,
-                    reviewerNameForRemediation: nil,
-                    remediationPassIndex: nil,
+                    remainingAssignments: [],
+                    roundNumber: 99,
                     targetFolder: targetFolder,
-                    folderName: folderName,
                     modelLabels: modelLabels,
                     openRouterKey: openRouterKey,
-                    steeringInbox: steeringInbox,
-                    filesSummary: &filesSummary,
-                    howToRun: &howToRun,
                     onEvent: onEvent
                 )
+                session = steeredSession
+                if wantsWrapUp {
+                    shouldWrapUp = true
+                    if let steerSummary, !steerSummary.isEmpty {
+                        verificationSummary = steerSummary
+                    }
+                } else if didSteer && !postQAWaves.isEmpty {
+                    let postQAOutcome = try await runExecutionWaves(
+                        waves: postQAWaves,
+                        into: session,
+                        moderator: moderator,
+                        allCouncil: allCouncil,
+                        debaters: debaters,
+                        excludingBuilder: nil,
+                        reviewerNameForRemediation: nil,
+                        remediationPassIndex: nil,
+                        targetFolder: targetFolder,
+                        folderName: folderName,
+                        modelLabels: modelLabels,
+                        openRouterKey: openRouterKey,
+                        steeringInbox: steeringInbox,
+                        filesSummary: &filesSummary,
+                        howToRun: &howToRun,
+                        onEvent: onEvent
+                    )
+                    session = postQAOutcome.session
+                    if postQAOutcome.shouldWrapUp {
+                        shouldWrapUp = true
+                        if let s = postQAOutcome.wrapUpSummary, !s.isEmpty {
+                            verificationSummary = s
+                        }
+                    }
+                }
             }
         }
 
         // --- AUTOMATED FIX PASS IF QA CAUGHT ISSUES ---
-        if !verificationPassed && !issuesFound.isEmpty {
+        if !shouldWrapUp && !verificationPassed && !issuesFound.isEmpty {
             try Task.checkCancellation()
-            _ = await drainSteeringMessages(steeringInbox, into: &session, onEvent: onEvent)
             let fixer = selectPrimaryBuilder(
                 from: debaters,
                 excluding: verifier,
@@ -746,7 +867,7 @@ public final class DebateOrchestrator: Sendable {
             ))
             await onEvent(.sessionUpdated(session))
 
-            let fixResp = try await callModel(ModelCallRequest(
+            let fixRespOpt = try await callModelPreemptible(ModelCallRequest(
                 provider: fixer.provider,
                 modelID: fixer.modelID,
                 effort: fixer.effort,
@@ -762,44 +883,46 @@ public final class DebateOrchestrator: Sendable {
                 toolPhase: .coordinatedReadWrite,
                 workspacePath: targetFolder,
                 openRouterAPIKey: openRouterKey
-            ), in: session)
+            ), in: session, steeringInbox: steeringInbox, mode: .wrapUpOnly)
 
-            if let fixJSON = JSONExtractor.parseObject(fixResp.rawText) {
-                verificationPassed = (fixJSON["verification_passed"] as? Bool) ?? true
-                if let updatedFiles = (fixJSON["files_summary"] as? [String])?.filter({ !$0.isEmpty }), !updatedFiles.isEmpty {
-                    for f in updatedFiles where !filesSummary.contains(f) {
-                        filesSummary.append(f)
+            if let fixResp = fixRespOpt {
+                if let fixJSON = JSONExtractor.parseObject(fixResp.rawText) {
+                    verificationPassed = (fixJSON["verification_passed"] as? Bool) ?? true
+                    if let updatedFiles = (fixJSON["files_summary"] as? [String])?.filter({ !$0.isEmpty }), !updatedFiles.isEmpty {
+                        for f in updatedFiles where !filesSummary.contains(f) {
+                            filesSummary.append(f)
+                        }
                     }
+                    if let updatedRun = (fixJSON["how_to_run"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !updatedRun.isEmpty {
+                        howToRun = updatedRun
+                    }
+                } else {
+                    verificationPassed = true
                 }
-                if let updatedRun = (fixJSON["how_to_run"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !updatedRun.isEmpty {
-                    howToRun = updatedRun
-                }
-            } else {
-                verificationPassed = true
+
+                let fixTurn = parseDebateTurn(
+                    raw: fixResp.rawText,
+                    durationMs: fixResp.durationMs,
+                    roundNumber: 99,
+                    roundLabel: "Fix & Re-Verify",
+                    persona: fixer,
+                    modelLabel: modelLabels[fixer.modelID] ?? fixer.modelID,
+                    defaultStance: .executing
+                )
+                verificationSummary = fixTurn.spokenTake
+                session.entries.append(.turn(fixTurn))
+                session.updatedAt = Date()
+                await onEvent(.sessionUpdated(session))
+                await onEvent(.enqueueSpeech(SpeechQueueItem(
+                    id: fixTurn.id,
+                    persona: fixer,
+                    spokenText: fixTurn.spokenTake,
+                    contextLabel: "Fixed · \(fixer.name)"
+                )))
             }
 
-            let fixTurn = parseDebateTurn(
-                raw: fixResp.rawText,
-                durationMs: fixResp.durationMs,
-                roundNumber: 99,
-                roundLabel: "Fix & Re-Verify",
-                persona: fixer,
-                modelLabel: modelLabels[fixer.modelID] ?? fixer.modelID,
-                defaultStance: .executing
-            )
-            verificationSummary = fixTurn.spokenTake
-            session.entries.append(.turn(fixTurn))
-            session.updatedAt = Date()
-            await onEvent(.sessionUpdated(session))
-            await onEvent(.enqueueSpeech(SpeechQueueItem(
-                id: fixTurn.id,
-                persona: fixer,
-                spokenText: fixTurn.spokenTake,
-                contextLabel: "Fixed · \(fixer.name)"
-            )))
-
             if let steeringInbox, steeringInbox.hasPending {
-                let (steeredSession, didSteer, postFixWaves) = try await applyBuildSteeringIfNeeded(
+                let (steeredSession, didSteer, wantsWrapUp, postFixWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
                     steeringInbox: steeringInbox,
                     into: session,
                     moderator: moderator,
@@ -812,8 +935,13 @@ public final class DebateOrchestrator: Sendable {
                     onEvent: onEvent
                 )
                 session = steeredSession
-                if didSteer && !postFixWaves.isEmpty {
-                    session = try await runExecutionWaves(
+                if wantsWrapUp {
+                    shouldWrapUp = true
+                    if let steerSummary, !steerSummary.isEmpty {
+                        verificationSummary = steerSummary
+                    }
+                } else if didSteer && !postFixWaves.isEmpty {
+                    let postFixOutcome = try await runExecutionWaves(
                         waves: postFixWaves,
                         into: session,
                         moderator: moderator,
@@ -831,6 +959,13 @@ public final class DebateOrchestrator: Sendable {
                         howToRun: &howToRun,
                         onEvent: onEvent
                     )
+                    session = postFixOutcome.session
+                    if postFixOutcome.shouldWrapUp {
+                        shouldWrapUp = true
+                        if let s = postFixOutcome.wrapUpSummary, !s.isEmpty {
+                            verificationSummary = s
+                        }
+                    }
                 }
             }
         }
@@ -841,7 +976,7 @@ public final class DebateOrchestrator: Sendable {
         var finalCompletenessPasses: Int?
         var finalAcceptedBlockers: [String]?
 
-        if session.isCompletenessReviewOn {
+        if session.isCompletenessReviewOn && !shouldWrapUp {
             let reviewer = resolveCompletenessReviewer(
                 for: session,
                 moderator: moderator,
@@ -850,9 +985,64 @@ public final class DebateOrchestrator: Sendable {
             )
             finalCompletenessReviewerName = "\(reviewer.name) (\(reviewer.provider.shortName))"
             let maxCompletenessPasses = 6
+            var previousMissingCount: Int?
+            var previousCompletenessPercent: Int?
 
             for passIndex in 1...maxCompletenessPasses {
                 try Task.checkCancellation()
+
+                // Check for pending live steering before launching a new Completeness Audit pass
+                if let steeringInbox, steeringInbox.hasPending {
+                    let (steeredSession, didSteer, wantsWrapUp, preAuditWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
+                        steeringInbox: steeringInbox,
+                        into: session,
+                        moderator: moderator,
+                        debaters: debaters,
+                        remainingAssignments: [],
+                        roundNumber: 100 + passIndex,
+                        targetFolder: targetFolder,
+                        modelLabels: modelLabels,
+                        openRouterKey: openRouterKey,
+                        onEvent: onEvent
+                    )
+                    session = steeredSession
+                    if wantsWrapUp {
+                        shouldWrapUp = true
+                        if let steerSummary, !steerSummary.isEmpty {
+                            verificationSummary = steerSummary
+                        }
+                        break
+                    }
+                    if didSteer && !preAuditWaves.isEmpty {
+                        let preOutcome = try await runExecutionWaves(
+                            waves: preAuditWaves,
+                            into: session,
+                            moderator: moderator,
+                            allCouncil: allCouncil,
+                            debaters: debaters,
+                            excludingBuilder: reviewer,
+                            reviewerNameForRemediation: nil,
+                            remediationPassIndex: passIndex,
+                            targetFolder: targetFolder,
+                            folderName: folderName,
+                            modelLabels: modelLabels,
+                            openRouterKey: openRouterKey,
+                            steeringInbox: steeringInbox,
+                            filesSummary: &filesSummary,
+                            howToRun: &howToRun,
+                            onEvent: onEvent
+                        )
+                        session = preOutcome.session
+                        if preOutcome.shouldWrapUp {
+                            shouldWrapUp = true
+                            if let s = preOutcome.wrapUpSummary, !s.isEmpty {
+                                verificationSummary = s
+                            }
+                            break
+                        }
+                    }
+                }
+
                 finalCompletenessPasses = passIndex
                 session.stage = .verifyingBuild
                 session.entries.append(.roundBanner(RoundBanner(
@@ -866,7 +1056,8 @@ public final class DebateOrchestrator: Sendable {
                 ))
                 await onEvent(.sessionUpdated(session))
 
-                let auditResp = try await callModel(ModelCallRequest(
+                // Completeness Audit is read-only, so ANY live steering preempts it immediately!
+                let auditRespOpt = try await callModelPreemptible(ModelCallRequest(
                     provider: reviewer.provider,
                     modelID: reviewer.modelID,
                     effort: reviewer.effort,
@@ -882,7 +1073,62 @@ public final class DebateOrchestrator: Sendable {
                     toolPhase: .researchAndInspect,
                     workspacePath: targetFolder,
                     openRouterAPIKey: openRouterKey
-                ), in: session)
+                ), in: session, steeringInbox: steeringInbox, mode: .anySteering)
+
+                guard let auditResp = auditRespOpt else {
+                    // Preempted mid-audit by live steering! Handle immediately.
+                    if let steeringInbox, steeringInbox.hasPending {
+                        let (steeredSession, didSteer, wantsWrapUp, steeredWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
+                            steeringInbox: steeringInbox,
+                            into: session,
+                            moderator: moderator,
+                            debaters: debaters,
+                            remainingAssignments: [],
+                            roundNumber: 100 + passIndex,
+                            targetFolder: targetFolder,
+                            modelLabels: modelLabels,
+                            openRouterKey: openRouterKey,
+                            onEvent: onEvent
+                        )
+                        session = steeredSession
+                        if wantsWrapUp {
+                            shouldWrapUp = true
+                            if let steerSummary, !steerSummary.isEmpty {
+                                verificationSummary = steerSummary
+                            }
+                            break
+                        }
+                        if didSteer && !steeredWaves.isEmpty {
+                            let steeredOutcome = try await runExecutionWaves(
+                                waves: steeredWaves,
+                                into: session,
+                                moderator: moderator,
+                                allCouncil: allCouncil,
+                                debaters: debaters,
+                                excludingBuilder: reviewer,
+                                reviewerNameForRemediation: nil,
+                                remediationPassIndex: passIndex,
+                                targetFolder: targetFolder,
+                                folderName: folderName,
+                                modelLabels: modelLabels,
+                                openRouterKey: openRouterKey,
+                                steeringInbox: steeringInbox,
+                                filesSummary: &filesSummary,
+                                howToRun: &howToRun,
+                                onEvent: onEvent
+                            )
+                            session = steeredOutcome.session
+                            if steeredOutcome.shouldWrapUp {
+                                shouldWrapUp = true
+                                if let s = steeredOutcome.wrapUpSummary, !s.isEmpty {
+                                    verificationSummary = s
+                                }
+                                break
+                            }
+                        }
+                    }
+                    continue
+                }
 
                 let auditJSON = JSONExtractor.parseObject(auditResp.rawText)
                 let missingItems = (auditJSON?["missing_items"] as? [String])?
@@ -933,47 +1179,58 @@ public final class DebateOrchestrator: Sendable {
                     finalAcceptedBlockers = acceptedBlockers
                 }
 
-                // If user sent live steering while Completeness Audit was running, address it before signing off!
+                // Always process pending live steering after Completeness Audit (whether complete OR incomplete!)
                 if let steeringInbox, steeringInbox.hasPending {
-                    if isComplete && missingItems.isEmpty {
-                        let (steeredSession, didSteer, postAuditWaves) = try await applyBuildSteeringIfNeeded(
-                            steeringInbox: steeringInbox,
+                    let (steeredSession, didSteer, wantsWrapUp, postAuditWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
+                        steeringInbox: steeringInbox,
+                        into: session,
+                        moderator: moderator,
+                        debaters: debaters,
+                        remainingAssignments: [],
+                        roundNumber: 100 + passIndex,
+                        targetFolder: targetFolder,
+                        modelLabels: modelLabels,
+                        openRouterKey: openRouterKey,
+                        onEvent: onEvent
+                    )
+                    session = steeredSession
+                    if wantsWrapUp {
+                        shouldWrapUp = true
+                        if let steerSummary, !steerSummary.isEmpty {
+                            verificationSummary = steerSummary
+                        }
+                        break
+                    }
+                    if didSteer && !postAuditWaves.isEmpty {
+                        let postAuditOutcome = try await runExecutionWaves(
+                            waves: postAuditWaves,
                             into: session,
                             moderator: moderator,
+                            allCouncil: allCouncil,
                             debaters: debaters,
-                            remainingAssignments: [],
-                            roundNumber: 100 + passIndex,
+                            excludingBuilder: reviewer,
+                            reviewerNameForRemediation: nil,
+                            remediationPassIndex: passIndex,
                             targetFolder: targetFolder,
+                            folderName: folderName,
                             modelLabels: modelLabels,
                             openRouterKey: openRouterKey,
+                            steeringInbox: steeringInbox,
+                            filesSummary: &filesSummary,
+                            howToRun: &howToRun,
                             onEvent: onEvent
                         )
-                        session = steeredSession
-                        if didSteer && !postAuditWaves.isEmpty {
-                            session = try await runExecutionWaves(
-                                waves: postAuditWaves,
-                                into: session,
-                                moderator: moderator,
-                                allCouncil: allCouncil,
-                                debaters: debaters,
-                                excludingBuilder: reviewer,
-                                reviewerNameForRemediation: nil,
-                                remediationPassIndex: passIndex,
-                                targetFolder: targetFolder,
-                                folderName: folderName,
-                                modelLabels: modelLabels,
-                                openRouterKey: openRouterKey,
-                                steeringInbox: steeringInbox,
-                                filesSummary: &filesSummary,
-                                howToRun: &howToRun,
-                                onEvent: onEvent
-                            )
-                            if passIndex < maxCompletenessPasses {
-                                continue
+                        session = postAuditOutcome.session
+                        if postAuditOutcome.shouldWrapUp {
+                            shouldWrapUp = true
+                            if let s = postAuditOutcome.wrapUpSummary, !s.isEmpty {
+                                verificationSummary = s
                             }
+                            break
                         }
-                    } else {
-                        _ = await drainSteeringMessages(steeringInbox, into: &session, onEvent: onEvent)
+                        if passIndex < maxCompletenessPasses {
+                            continue
+                        }
                     }
                 }
 
@@ -983,6 +1240,24 @@ public final class DebateOrchestrator: Sendable {
                     verificationSummary = auditTurn.spokenTake
                     break
                 }
+
+                // Stagnation circuit breaker: if two consecutive completeness passes make zero progress, stop spinning!
+                if let prevMissing = previousMissingCount,
+                   let prevPct = previousCompletenessPercent,
+                   missingItems.count >= prevMissing,
+                   pct <= prevPct {
+                    session.entries.append(.systemNote(
+                        UUID(),
+                        "Completeness audit plateaued at \(pct)% with \(missingItems.count) remaining gap\(missingItems.count == 1 ? "" : "s") across consecutive passes — stopping remediation loop."
+                    ))
+                    session.updatedAt = Date()
+                    await onEvent(.sessionUpdated(session))
+                    verificationPassed = false
+                    verificationSummary = auditTurn.spokenTake
+                    break
+                }
+                previousMissingCount = missingItems.count
+                previousCompletenessPercent = pct
 
                 if passIndex == maxCompletenessPasses {
                     verificationPassed = false
@@ -1004,7 +1279,8 @@ public final class DebateOrchestrator: Sendable {
                 ))
                 await onEvent(.sessionUpdated(session))
 
-                let remPlanResp = try await callModel(ModelCallRequest(
+                // Remediation Dispatch is read-only, so ANY live steering preempts it immediately!
+                let remPlanRespOpt = try await callModelPreemptible(ModelCallRequest(
                     provider: moderator.provider,
                     modelID: moderator.modelID,
                     effort: moderator.effort,
@@ -1021,7 +1297,61 @@ public final class DebateOrchestrator: Sendable {
                     toolPhase: .researchAndInspect,
                     workspacePath: targetFolder,
                     openRouterAPIKey: openRouterKey
-                ), in: session)
+                ), in: session, steeringInbox: steeringInbox, mode: .anySteering)
+
+                guard let remPlanResp = remPlanRespOpt else {
+                    if let steeringInbox, steeringInbox.hasPending {
+                        let (steeredSession, didSteer, wantsWrapUp, steeredWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
+                            steeringInbox: steeringInbox,
+                            into: session,
+                            moderator: moderator,
+                            debaters: debaters,
+                            remainingAssignments: [],
+                            roundNumber: 110 + passIndex,
+                            targetFolder: targetFolder,
+                            modelLabels: modelLabels,
+                            openRouterKey: openRouterKey,
+                            onEvent: onEvent
+                        )
+                        session = steeredSession
+                        if wantsWrapUp {
+                            shouldWrapUp = true
+                            if let steerSummary, !steerSummary.isEmpty {
+                                verificationSummary = steerSummary
+                            }
+                            break
+                        }
+                        if didSteer && !steeredWaves.isEmpty {
+                            let steeredOutcome = try await runExecutionWaves(
+                                waves: steeredWaves,
+                                into: session,
+                                moderator: moderator,
+                                allCouncil: allCouncil,
+                                debaters: debaters,
+                                excludingBuilder: reviewer,
+                                reviewerNameForRemediation: nil,
+                                remediationPassIndex: passIndex,
+                                targetFolder: targetFolder,
+                                folderName: folderName,
+                                modelLabels: modelLabels,
+                                openRouterKey: openRouterKey,
+                                steeringInbox: steeringInbox,
+                                filesSummary: &filesSummary,
+                                howToRun: &howToRun,
+                                onEvent: onEvent
+                            )
+                            session = steeredOutcome.session
+                            if steeredOutcome.shouldWrapUp {
+                                shouldWrapUp = true
+                                if let s = steeredOutcome.wrapUpSummary, !s.isEmpty {
+                                    verificationSummary = s
+                                }
+                                break
+                            }
+                        }
+                    }
+                    continue
+                }
 
                 let remPlanTurn = parseDebateTurn(
                     raw: remPlanResp.rawText,
@@ -1042,9 +1372,17 @@ public final class DebateOrchestrator: Sendable {
                     contextLabel: "Dispatch · \(moderator.name)"
                 )))
 
+                let remPlanJSON = JSONExtractor.parseObject(remPlanResp.rawText)
+                if (remPlanJSON?["stop_and_wrap_up"] as? Bool) == true {
+                    shouldWrapUp = true
+                    verificationSummary = remPlanTurn.spokenTake
+                    break
+                }
+
                 var remAssignments: [ExecutionAssignment] = []
-                if let remPlanJSON = JSONExtractor.parseObject(remPlanResp.rawText),
-                   let rawAssign = remPlanJSON["execution_assignments"] as? [[String: Any]] {
+                var remPlanHadExplicitArray = false
+                if let rawAssign = remPlanJSON?["execution_assignments"] as? [[String: Any]] {
+                    remPlanHadExplicitArray = true
                     for item in rawAssign.prefix(8) {
                         guard let who = (item["assigned_to"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                               let instr = (item["task_instruction"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1058,6 +1396,12 @@ public final class DebateOrchestrator: Sendable {
                             wave: wave
                         ))
                     }
+                }
+                if remPlanHadExplicitArray && remAssignments.isEmpty {
+                    // Chair explicitly dispatched zero remediation tasks — stop looping!
+                    shouldWrapUp = true
+                    verificationSummary = remPlanTurn.spokenTake
+                    break
                 }
                 if remAssignments.isEmpty {
                     let joinedMissing = missingItems.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
@@ -1076,7 +1420,7 @@ public final class DebateOrchestrator: Sendable {
                 session.stage = .executingPlan
                 await onEvent(.sessionUpdated(session))
 
-                session = try await runExecutionWaves(
+                let remOutcome = try await runExecutionWaves(
                     waves: remWaves,
                     into: session,
                     moderator: moderator,
@@ -1094,6 +1438,14 @@ public final class DebateOrchestrator: Sendable {
                     howToRun: &howToRun,
                     onEvent: onEvent
                 )
+                session = remOutcome.session
+                if remOutcome.shouldWrapUp {
+                    shouldWrapUp = true
+                    if let s = remOutcome.wrapUpSummary, !s.isEmpty {
+                        verificationSummary = s
+                    }
+                    break
+                }
             }
         }
 
@@ -1118,7 +1470,12 @@ public final class DebateOrchestrator: Sendable {
         }
         session.stage = .completed
         session.updatedAt = Date()
-        await onEvent(.activeThinkersChanged([], statusLabel: "Build & verification complete in \(folderName)"))
+        await onEvent(.activeThinkersChanged(
+            [],
+            statusLabel: shouldWrapUp
+                ? "Wrapped up per your direction in \(folderName)"
+                : "Build & verification complete in \(folderName)"
+        ))
         await onEvent(.sessionUpdated(session))
         return session
     }
@@ -1516,6 +1873,11 @@ public final class DebateOrchestrator: Sendable {
         return nil
     }
 
+    private enum WaveGroupItem: Sendable {
+        case outcome(WaveTaskOutcome)
+        case preemptedByWrapUp
+    }
+
     private struct WaveTaskOutcome: Sendable {
         let orderIndex: Int
         let executor: Persona
@@ -1539,7 +1901,7 @@ public final class DebateOrchestrator: Sendable {
         filesSummary: inout [String],
         howToRun: inout String,
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
-    ) async throws -> DebateSession {
+    ) async throws -> (session: DebateSession, shouldWrapUp: Bool, wrapUpSummary: String?) {
         var session = initialSession
         let webOn = session.allowWebSearch
         var pendingWaves = waves
@@ -1552,7 +1914,7 @@ public final class DebateOrchestrator: Sendable {
             if let steeringInbox, steeringInbox.hasPending {
                 let remainingItems = pendingWaves.flatMap(\.items)
                 let steerRoundNum = remediationPassIndex.map { 110 + $0 } ?? 98
-                let (steeredSession, didSteer, updatedWaves) = try await applyBuildSteeringIfNeeded(
+                let (steeredSession, didSteer, shouldWrapUp, updatedWaves, steerSummary) = try await applyBuildSteeringIfNeeded(
                     steeringInbox: steeringInbox,
                     into: session,
                     moderator: moderator,
@@ -1565,6 +1927,9 @@ public final class DebateOrchestrator: Sendable {
                     onEvent: onEvent
                 )
                 session = steeredSession
+                if shouldWrapUp {
+                    return (session, true, steerSummary)
+                }
                 if didSteer {
                     pendingWaves = updatedWaves
                 }
@@ -1609,8 +1974,16 @@ public final class DebateOrchestrator: Sendable {
 
             var waveSuccessCount = 0
             var firstWaveError: Error?
+            var preemptedByWrapUp = false
 
-            try await withThrowingTaskGroup(of: WaveTaskOutcome.self) { group in
+            try await withThrowingTaskGroup(of: WaveGroupItem.self) { group in
+                if let steeringInbox {
+                    group.addTask {
+                        await steeringInbox.waitForSteering(wrapUpOnly: true)
+                        return .preemptedByWrapUp
+                    }
+                }
+
                 for entry in resolved {
                     let peers = resolved
                         .filter { $0.index != entry.index }
@@ -1685,62 +2058,82 @@ public final class DebateOrchestrator: Sendable {
                                     }
                                 }
                             }
-                            return WaveTaskOutcome(
+                            return .outcome(WaveTaskOutcome(
                                 orderIndex: entry.index,
                                 executor: entry.executor,
                                 result: .success((turn, extractedFiles, extractedRun))
-                            )
+                            ))
                         } catch {
-                            return WaveTaskOutcome(
+                            return .outcome(WaveTaskOutcome(
                                 orderIndex: entry.index,
                                 executor: entry.executor,
                                 result: .failure(error)
-                            )
+                            ))
                         }
                     }
                 }
 
                 // Stream each builder's turn & voice cue live onto the timeline the moment that builder finishes!
-                for try await outcome in group {
-                    remainingByIndex.removeValue(forKey: outcome.orderIndex)
-                    switch outcome.result {
-                    case .success(let payload):
-                        waveSuccessCount += 1
-                        for f in payload.files where !filesSummary.contains(f) {
-                            filesSummary.append(f)
-                        }
-                        if !payload.runCmd.isEmpty {
-                            howToRun = payload.runCmd
-                        }
-                        session.entries.append(.turn(payload.turn))
-                        session.updatedAt = Date()
-                        await onEvent(.sessionUpdated(session))
-                        await onEvent(.enqueueSpeech(SpeechQueueItem(
-                            id: payload.turn.id,
-                            persona: outcome.executor,
-                            spokenText: payload.turn.spokenTake,
-                            contextLabel: (remediationPassIndex != nil ? "Remediated" : "Built") + " · \(outcome.executor.name)"
-                        )))
-                    case .failure(let err):
+                // If wrap-up steering arrives mid-wave, cancel all active builder subprocesses immediately!
+                for try await item in group {
+                    switch item {
+                    case .preemptedByWrapUp:
                         if Task.isCancelled { throw ModelRunnerError.cancelled }
-                        if case ModelRunnerError.cancelled = err { throw err }
-                        firstWaveError = firstWaveError ?? err
-                        session.entries.append(.systemNote(
-                            UUID(),
-                            "\(outcome.executor.name) encountered an error in Wave \(currentWaveNumber): \(err.localizedDescription)"
-                        ))
-                        session.updatedAt = Date()
-                        await onEvent(.sessionUpdated(session))
-                    }
+                        preemptedByWrapUp = true
+                        group.cancelAll()
+                        break
+                    case .outcome(let outcome):
+                        remainingByIndex.removeValue(forKey: outcome.orderIndex)
+                        switch outcome.result {
+                        case .success(let payload):
+                            waveSuccessCount += 1
+                            for f in payload.files where !filesSummary.contains(f) {
+                                filesSummary.append(f)
+                            }
+                            if !payload.runCmd.isEmpty {
+                                howToRun = payload.runCmd
+                            }
+                            session.entries.append(.turn(payload.turn))
+                            session.updatedAt = Date()
+                            await onEvent(.sessionUpdated(session))
+                            await onEvent(.enqueueSpeech(SpeechQueueItem(
+                                id: payload.turn.id,
+                                persona: outcome.executor,
+                                spokenText: payload.turn.spokenTake,
+                                contextLabel: (remediationPassIndex != nil ? "Remediated" : "Built") + " · \(outcome.executor.name)"
+                            )))
+                        case .failure(let err):
+                            if Task.isCancelled { throw ModelRunnerError.cancelled }
+                            if case ModelRunnerError.cancelled = err { throw err }
+                            firstWaveError = firstWaveError ?? err
+                            session.entries.append(.systemNote(
+                                UUID(),
+                                "\(outcome.executor.name) encountered an error in Wave \(currentWaveNumber): \(err.localizedDescription)"
+                            ))
+                            session.updatedAt = Date()
+                            await onEvent(.sessionUpdated(session))
+                        }
 
-                    if !remainingByIndex.isEmpty {
-                        let stillWorking = remainingByIndex.values.map(\.name).joined(separator: ", ")
-                        await onEvent(.activeThinkersChanged(
-                            Set(remainingByIndex.values.map(\.id)),
-                            statusLabel: "\(prefixLabel): Waiting on \(stillWorking) in \(folderName)…"
-                        ))
+                        if remainingByIndex.isEmpty {
+                            group.cancelAll()
+                            break
+                        } else {
+                            let stillWorking = remainingByIndex.values.map(\.name).joined(separator: ", ")
+                            await onEvent(.activeThinkersChanged(
+                                Set(remainingByIndex.values.map(\.id)),
+                                statusLabel: "\(prefixLabel): Waiting on \(stillWorking) in \(folderName)…"
+                            ))
+                        }
+                    }
+                    if preemptedByWrapUp || remainingByIndex.isEmpty {
+                        break
                     }
                 }
+            }
+
+            if preemptedByWrapUp {
+                // Loop immediately to the top where `steeringInbox.hasPending` triggers fast Chair wrap-up!
+                continue
             }
 
             if waveSuccessCount == 0, let firstWaveError {
@@ -1748,7 +2141,7 @@ public final class DebateOrchestrator: Sendable {
             }
         }
 
-        return session
+        return (session, false, nil)
     }
 
     /// Synthesizes a tailored coding-harness handoff prompt using the Chair when the user wants custom AI synthesis/filtering.
@@ -2634,7 +3027,7 @@ public final class DebateOrchestrator: Sendable {
         let steerResp = try await callModel(ModelCallRequest(
             provider: moderator.provider,
             modelID: moderator.modelID,
-            effort: moderator.effort,
+            effort: .low,
             systemPrompt: DebatePrompts.chairLiveSteeringPrompt(
                 moderator: moderator,
                 debaters: debaters,
@@ -2642,14 +3035,17 @@ public final class DebateOrchestrator: Sendable {
                 isNearEndOfDebate: isNearEndOfDebate
             ),
             userPrompt: buildTranscriptContext(for: session),
-            allowWebSearch: session.allowWebSearch,
-            toolPhase: researchPhase(for: session),
+            allowWebSearch: false,
+            toolPhase: .closedBook,
             workspacePath: session.workspacePath,
             openRouterAPIKey: openRouterKey
         ), in: session)
 
         let parsed = JSONExtractor.parseObject(steerResp.rawText)
-        let needsExtra = (parsed?["needs_extra_round"] as? Bool) ?? false
+        let explicitWrapUp = (parsed?["stop_and_wrap_up"] as? Bool) ?? false
+        let userRequestedWrapUp = steeringTexts.contains { UserPromptMessage.isWrapUpDirective($0) }
+        let isWrapUp = explicitWrapUp || userRequestedWrapUp
+        let needsExtra = isWrapUp ? false : ((parsed?["needs_extra_round"] as? Bool) ?? false)
 
         let chairTurn = parseDebateTurn(
             raw: steerResp.rawText,
@@ -2671,7 +3067,7 @@ public final class DebateOrchestrator: Sendable {
         )))
 
         // If the Chair routed a direct question to a specific panelist who is NOT already scheduled next, let them answer right now!
-        if allowImmediatePeerReply,
+        if !isWrapUp, allowImmediatePeerReply,
            let peerQ = chairTurn.directQuestionForPeer, !peerQ.isEmpty,
            let targetName = chairTurn.targetPersonaName, !targetName.isEmpty,
            let targetPeer = debaters.first(where: {
@@ -2815,36 +3211,40 @@ public final class DebateOrchestrator: Sendable {
         modelLabels: [String: String],
         openRouterKey: String?,
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
-    ) async throws -> (session: DebateSession, didSteer: Bool, updatedWaves: [ExecutionWave]) {
+    ) async throws -> (session: DebateSession, didSteer: Bool, shouldWrapUp: Bool, updatedWaves: [ExecutionWave], summaryText: String?) {
         var session = initialSession
         let drained = await drainSteeringMessages(steeringInbox, into: &session, onEvent: onEvent)
         let steeringTexts = Self.formatSteeringTexts(drained)
         guard !steeringTexts.isEmpty else {
-            return (session, false, Self.partitionIntoParallelWaves(remainingAssignments, workspaceRoot: targetFolder))
+            return (session, false, false, Self.partitionIntoParallelWaves(remainingAssignments, workspaceRoot: targetFolder), nil)
         }
+
+        let userRequestedWrapUp = steeringTexts.contains { UserPromptMessage.isWrapUpDirective($0) }
 
         try Task.checkCancellation()
         session.stage = .synthesizingVerdict
         await onEvent(.activeThinkersChanged(
             [moderator.id],
-            statusLabel: "\(moderator.name) is reading your live steering & updating build workstreams…"
+            statusLabel: userRequestedWrapUp
+                ? "\(moderator.name) is wrapping up immediately per your steering…"
+                : "\(moderator.name) is reading your live steering & updating build workstreams…"
         ))
         await onEvent(.sessionUpdated(session))
 
         let steerResp = try await callModel(ModelCallRequest(
             provider: moderator.provider,
             modelID: moderator.modelID,
-            effort: moderator.effort,
+            effort: .low,
             systemPrompt: DebatePrompts.buildLiveSteeringPrompt(
                 moderator: moderator,
                 debaters: debaters,
                 steeringTexts: steeringTexts,
-                remainingAssignments: remainingAssignments,
+                remainingAssignments: userRequestedWrapUp ? [] : remainingAssignments,
                 workspacePath: targetFolder
             ),
             userPrompt: buildTranscriptContext(for: session),
-            allowWebSearch: session.allowWebSearch,
-            toolPhase: .researchAndInspect,
+            allowWebSearch: false,
+            toolPhase: .closedBook,
             workspacePath: targetFolder,
             openRouterAPIKey: openRouterKey
         ), in: session)
@@ -2853,7 +3253,7 @@ public final class DebateOrchestrator: Sendable {
             raw: steerResp.rawText,
             durationMs: steerResp.durationMs,
             roundNumber: roundNumber,
-            roundLabel: "Live Steering",
+            roundLabel: userRequestedWrapUp ? "Wrap-Up Summary" : "Live Steering",
             persona: moderator,
             modelLabel: modelLabels[moderator.modelID] ?? moderator.modelID,
             defaultStance: .moderating
@@ -2865,12 +3265,20 @@ public final class DebateOrchestrator: Sendable {
             id: steerTurn.id,
             persona: moderator,
             spokenText: steerTurn.spokenTake,
-            contextLabel: "Live Steering · \(moderator.name)"
+            contextLabel: userRequestedWrapUp ? "Wrap-Up · \(moderator.name)" : "Live Steering · \(moderator.name)"
         )))
+
+        let parsedJSON = JSONExtractor.parseObject(steerResp.rawText)
+        let explicitWrapUp = (parsedJSON?["stop_and_wrap_up"] as? Bool) ?? false
+        let shouldWrapUp = explicitWrapUp || userRequestedWrapUp
+
+        if shouldWrapUp {
+            return (session, true, true, [], steerTurn.spokenTake)
+        }
 
         var updatedAssignments: [ExecutionAssignment] = []
         var parsedHasExplicitArray = false
-        if let json = JSONExtractor.parseObject(steerResp.rawText),
+        if let json = parsedJSON,
            let rawAssign = json["execution_assignments"] as? [[String: Any]] {
             parsedHasExplicitArray = true
             for item in rawAssign.prefix(8) {
@@ -2904,7 +3312,7 @@ public final class DebateOrchestrator: Sendable {
         let newWaves = Self.partitionIntoParallelWaves(updatedAssignments, workspaceRoot: targetFolder)
         session.stage = .executingPlan
         await onEvent(.sessionUpdated(session))
-        return (session, true, newWaves)
+        return (session, true, false, newWaves, steerTurn.spokenTake)
     }
 
     // MARK: - Parsing & Formatting Helpers

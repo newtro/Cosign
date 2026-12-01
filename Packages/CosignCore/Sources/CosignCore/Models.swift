@@ -1024,33 +1024,145 @@ public struct UserPromptMessage: Identifiable, Codable, Hashable, Sendable {
         self.steeredToPersonaName = steeredToPersonaName
         self.createdAt = createdAt
     }
+
+    /// Detects explicit user directives asking to stop further work and wrap up immediately
+    /// (e.g. "no more, wrap it up", "stop immediately", "finish up", "tldr").
+    public static func isWrapUpDirective(_ text: String) -> Bool {
+        let normalized = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+        guard !normalized.isEmpty else { return false }
+
+        let exactMatches: Set<String> = [
+            "stop", "stop!", "enough", "enough!", "done", "done!",
+            "tldr", "tl;dr", "wrap up", "wrap it up", "finish", "finish up"
+        ]
+        if exactMatches.contains(normalized) {
+            return true
+        }
+
+        let phrases = [
+            "wrap it up",
+            "wrap this up",
+            "wrap up",
+            "no more",
+            "stop immediately",
+            "stop immediatly",
+            "stop right now",
+            "stop now",
+            "stop all",
+            "please stop",
+            "just stop",
+            "in a loop",
+            "finish up",
+            "finish now",
+            "call it done",
+            "that's enough",
+            "thats enough",
+            "we're done",
+            "were done",
+            "we are done",
+            "don't do any more",
+            "dont do any more",
+            "do not do any more",
+            "tldr",
+            "tl;dr"
+        ]
+        return phrases.contains { normalized.contains($0) }
+    }
 }
 
 /// Thread-safe inbox allowing the UI to pass live steering comments into an active `DebateOrchestrator` run
-/// so the Moderator / Chair leading the debate or build reads and applies them at the earliest turn boundary.
+/// so the Moderator / Chair leading the debate or build reads and applies them immediately, including
+/// reactive wakeup / preemption of long-running turns when steering arrives.
 public final class SteeringInbox: Sendable {
-    private let box = LockedBox<[UserPromptMessage]>([])
+    private struct State {
+        var messages: [UserPromptMessage] = []
+        var anyWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+        var wrapUpWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    }
+
+    private let box = LockedBox<State>(State())
 
     public init() {}
 
     public func enqueue(_ message: UserPromptMessage) {
-        box.withLock { $0.append(message) }
+        let isWrapUp = UserPromptMessage.isWrapUpDirective(message.text)
+        let toResume: [CheckedContinuation<Void, Never>] = box.withLock { state in
+            state.messages.append(message)
+            var continuations = Array(state.anyWaiters.values)
+            state.anyWaiters.removeAll()
+            if isWrapUp {
+                continuations.append(contentsOf: state.wrapUpWaiters.values)
+                state.wrapUpWaiters.removeAll()
+            }
+            return continuations
+        }
+        for cont in toResume {
+            cont.resume()
+        }
     }
 
     public var hasPending: Bool {
-        box.withLock { !$0.isEmpty }
+        box.withLock { !$0.messages.isEmpty }
+    }
+
+    public var hasWrapUpPending: Bool {
+        box.withLock { state in
+            state.messages.contains { UserPromptMessage.isWrapUpDirective($0.text) }
+        }
     }
 
     public func peekAll() -> [UserPromptMessage] {
-        box.withLock { $0 }
+        box.withLock { $0.messages }
     }
 
     public func drainAll() -> [UserPromptMessage] {
-        box.withLock { items in
-            guard !items.isEmpty else { return [] }
-            let drained = items
-            items.removeAll()
+        box.withLock { state in
+            guard !state.messages.isEmpty else { return [] }
+            let drained = state.messages
+            state.messages.removeAll()
             return drained
+        }
+    }
+
+    /// Suspends until a matching steering message is enqueued (or returns immediately if one is already pending).
+    /// Returns immediately on Task cancellation without leaking continuations.
+    public func waitForSteering(wrapUpOnly: Bool = false) async {
+        let alreadyReady = wrapUpOnly ? hasWrapUpPending : hasPending
+        if alreadyReady || Task.isCancelled { return }
+
+        let token = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeNow: Bool = box.withLock { state in
+                    let ready = wrapUpOnly
+                        ? state.messages.contains { UserPromptMessage.isWrapUpDirective($0.text) }
+                        : !state.messages.isEmpty
+                    if ready || Task.isCancelled {
+                        return true
+                    }
+                    if wrapUpOnly {
+                        state.wrapUpWaiters[token] = continuation
+                    } else {
+                        state.anyWaiters[token] = continuation
+                    }
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            let cont: CheckedContinuation<Void, Never>? = box.withLock { state in
+                if wrapUpOnly {
+                    return state.wrapUpWaiters.removeValue(forKey: token)
+                } else {
+                    return state.anyWaiters.removeValue(forKey: token)
+                }
+            }
+            cont?.resume()
         }
     }
 }
