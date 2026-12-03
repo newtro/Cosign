@@ -6,6 +6,15 @@
     <description>Cosign updates</description>
     <language>en</language>
     <item>
+      <title>Version 1.4.0</title>
+      <pubDate>Thu, 03 Dec 2026 18:05:16 GMT</pubDate>
+      <sparkle:version>36</sparkle:version>
+      <sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <sparkle:releaseNotesLink>https://github.com/newtro/Cosign/releases/tag/v1.4.0</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/newtro/Cosign/releases/download/v1.4.0/Cosign-1.4.0.zip" type="application/octet-stream" sparkle:edSignature="oGBPx09XlpfxoxspzuplZGJDH2ylYGuexbcZcMnY0f5JWWQf8ejsgTEwIQzwkBpXbLFTbOKZezQNMWXjZ+6/Bg==" length="6852285"/>
+    </item>
+    <item>
       <title>Version 1.3.1</title>
       <pubDate>Tue, 01 Dec 2026 22:54:50 GMT</pubDate>
       <sparkle:version>33</sparkle:version>
