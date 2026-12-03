@@ -915,6 +915,14 @@ struct CosignSettingsView: View {
                 set: { _ in model.toggleAutoSpeak() }
             ))
 
+            Toggle("Automatically present Full Report Reader when a debate or task finishes", isOn: Binding(
+                get: { model.preferences.autoPresentReportOnCompletion ?? true },
+                set: { newVal in
+                    model.preferences.autoPresentReportOnCompletion = newVal
+                    model.store.savePreferences(model.preferences)
+                }
+            ))
+
             Toggle("Display subtle vocal stage cues (e.g. laughs, sighs) in turn cards", isOn: Binding(
                 get: { model.preferences.showVocalTagsInText },
                 set: { newVal in

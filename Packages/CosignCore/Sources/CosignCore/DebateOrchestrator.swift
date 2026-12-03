@@ -18,6 +18,7 @@ public enum OrchestratorEvent: Sendable {
     case sessionUpdated(DebateSession)
     case activeThinkersChanged(Set<UUID>, statusLabel: String)
     case enqueueSpeech(SpeechQueueItem)
+    case presentDocument(SessionPresentationDocument)
 }
 
 /// Drives Intake Interview → Parallel Blind Investigation → Chair-Moderated Inter-Persona Debate → Co-Signed Verdict → Chair-Coordinated Sequential Execution.
@@ -141,54 +142,20 @@ public final class DebateOrchestrator: Sendable {
         }
 
         // If a prior run already finished/cancelled and the user sends a stop / wrap-up / TL;DR message,
-        // respond immediately with a fast closed-book Chair summary instead of launching a new multi-agent huddle!
+        // respond immediately with a fast closed-book Chair executive summary & full presented document instead of launching a new multi-agent huddle!
         if hadPriorVerdict && UserPromptMessage.isWrapUpDirective(trimmed) {
-            session.stage = .synthesizingVerdict
-            await onEvent(.activeThinkersChanged(
-                [moderator.id],
-                statusLabel: "\(moderator.name) is wrapping up with a concise summary…"
-            ))
-            await onEvent(.sessionUpdated(session))
-
-            let summaryResp = try await callModel(ModelCallRequest(
-                provider: moderator.provider,
-                modelID: moderator.modelID,
+            return try await synthesizeSessionPresentation(
+                into: session,
+                moderator: moderator,
+                debaters: debaters,
+                targetFolder: session.workspacePath,
+                extraFilesSummary: [],
+                wasWrappedUpEarly: true,
                 effort: .low,
-                systemPrompt: DebatePrompts.buildLiveSteeringPrompt(
-                    moderator: moderator,
-                    debaters: debaters,
-                    steeringTexts: [trimmed],
-                    remainingAssignments: [],
-                    workspacePath: session.workspacePath
-                ),
-                userPrompt: buildTranscriptContext(for: session),
-                allowWebSearch: false,
-                toolPhase: .closedBook,
-                workspacePath: session.workspacePath,
-                openRouterAPIKey: openRouterKey
-            ), in: session)
-
-            let summaryTurn = parseDebateTurn(
-                raw: summaryResp.rawText,
-                durationMs: summaryResp.durationMs,
-                roundNumber: 99,
-                roundLabel: "Wrap-Up Summary",
-                persona: moderator,
-                modelLabel: modelLabels[moderator.modelID] ?? moderator.modelID,
-                defaultStance: .moderating
+                enqueueAudio: true,
+                openRouterKey: openRouterKey,
+                onEvent: onEvent
             )
-            session.entries.append(.turn(summaryTurn))
-            session.stage = .completed
-            session.updatedAt = Date()
-            await onEvent(.activeThinkersChanged([], statusLabel: "Wrapped up per your direction"))
-            await onEvent(.sessionUpdated(session))
-            await onEvent(.enqueueSpeech(SpeechQueueItem(
-                id: summaryTurn.id,
-                persona: moderator,
-                spokenText: summaryTurn.spokenTake,
-                contextLabel: "Wrap-Up · \(moderator.name)"
-            )))
-            return session
         }
 
         // Step 1: Intake Scan & Optional Clarifying Interview
@@ -533,8 +500,8 @@ public final class DebateOrchestrator: Sendable {
         )
     }
 
-    /// Resumes an interrupted (`.error` or `.cancelled`) session from its saved user prompt & interview answers,
-    /// cleaning up trailing error notes or an empty trailing round banner so the timeline stays spotless.
+    /// Resumes an interrupted (`.error` or `.cancelled`) session from its saved checkpoint,
+    /// cleaning up trailing error notes or an empty trailing round banner and continuing from the interrupted round/phase.
     public func resumeInterruptedDebate(
         into initialSession: DebateSession,
         moderator: Persona,
@@ -547,12 +514,11 @@ public final class DebateOrchestrator: Sendable {
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
     ) async throws -> DebateSession {
         var session = initialSession
-        // Strip trailing system error notes
+        // Strip trailing system error notes and orphan round banners that had zero turns after them
         while let last = session.entries.last {
             if case .systemNote = last {
                 session.entries.removeLast()
             } else if case .roundBanner = last {
-                // Remove orphan round banner that had zero turns after it
                 session.entries.removeLast()
             } else {
                 break
@@ -561,10 +527,18 @@ public final class DebateOrchestrator: Sendable {
         session.updatedAt = Date()
         await onEvent(.sessionUpdated(session))
 
-        let hadPriorVerdict = session.entries.contains {
+        let lastVerdictIdx = session.entries.lastIndex {
             if case .verdict = $0 { return true }
             return false
         }
+        let hadPriorVerdict = lastVerdictIdx != nil
+        let hasPresentationAfterLastVerdict: Bool = {
+            guard let vIdx = lastVerdictIdx else { return false }
+            return session.entries[(vIdx + 1)...].contains {
+                if case .presentation = $0 { return true }
+                return false
+            }
+        }()
 
         if session.isCoordinatorLed && !hadPriorVerdict && !hasApprovedTeamProposal(in: session) {
             return try await runTeamAssemblyProposal(
@@ -580,6 +554,28 @@ public final class DebateOrchestrator: Sendable {
         }
 
         if session.activeMode == .build {
+            if let vIdx = lastVerdictIdx,
+               case .verdict(let lastVerdict) = session.entries[vIdx],
+               !hasPresentationAfterLastVerdict {
+                let startedNewHuddleAfterVerdict = session.entries[(vIdx + 1)...].contains {
+                    if case .turn(let t) = $0 { return t.roundNumber == 1 }
+                    if case .roundBanner(let b) = $0 { return b.roundNumber == 1 }
+                    return false
+                }
+                if !startedNewHuddleAfterVerdict {
+                    return try await executeVerdictPlan(
+                        verdictID: lastVerdict.id,
+                        into: session,
+                        moderator: moderator,
+                        debaters: debaters,
+                        allPersonas: allPersonas,
+                        modelLabels: modelLabels,
+                        openRouterKey: openRouterKey,
+                        steeringInbox: steeringInbox,
+                        onEvent: onEvent
+                    )
+                }
+            }
             return try await runBuildSessionToCompletion(
                 session: session,
                 moderator: moderator,
@@ -589,10 +585,62 @@ public final class DebateOrchestrator: Sendable {
                 modelLabels: modelLabels,
                 openRouterKey: openRouterKey,
                 isIncrementalFollowUp: hadPriorVerdict,
+                resumingInterrupted: true,
                 steeringInbox: steeringInbox,
                 onEvent: onEvent
             )
         }
+
+        // In Debate Mode: if the latest verdict was already written and no follow-up prompt/turn started after it,
+        // resume post-verdict auto-execution or finalize presentation directly rather than starting a new round.
+        if let vIdx = lastVerdictIdx,
+           case .verdict(let lastVerdict) = session.entries[vIdx] {
+            let hasActivityAfterVerdict = session.entries[(vIdx + 1)...].contains {
+                switch $0 {
+                case .userPrompt, .turn: return true
+                default: return false
+                }
+            }
+            if !hasActivityAfterVerdict {
+                if session.hasFullCLITools,
+                   lastVerdict.shouldAutoExecute == true,
+                   let assignments = lastVerdict.executionAssignments,
+                   !assignments.isEmpty {
+                    return try await executeVerdictPlan(
+                        verdictID: lastVerdict.id,
+                        into: session,
+                        moderator: moderator,
+                        debaters: debaters,
+                        allPersonas: allPersonas,
+                        modelLabels: modelLabels,
+                        openRouterKey: openRouterKey,
+                        steeringInbox: steeringInbox,
+                        onEvent: onEvent
+                    )
+                }
+                if !hasPresentationAfterLastVerdict {
+                    let debateDeliverables = DeliverableScanner.discoverDeliverables(in: session)
+                    let presentation = SessionReportAssembler.finalizePresentation(
+                        author: moderator,
+                        session: session,
+                        title: lastVerdict.headline,
+                        spokenAnnouncement: lastVerdict.spokenVerdict,
+                        rawSummaryMarkdown: lastVerdict.summaryMarkdown ?? "",
+                        rawFullDocumentMarkdown: lastVerdict.fullDocumentMarkdown ?? "",
+                        highlightMetrics: lastVerdict.highlightMetrics ?? [],
+                        deliverables: debateDeliverables,
+                        isAISynthesized: (lastVerdict.summaryMarkdown != nil || lastVerdict.fullDocumentMarkdown != nil)
+                    )
+                    session.entries.append(.presentation(presentation))
+                }
+                session.stage = .completed
+                session.updatedAt = Date()
+                await onEvent(.activeThinkersChanged([], statusLabel: "Co-Signed Verdict & Full Report ready"))
+                await onEvent(.sessionUpdated(session))
+                return session
+            }
+        }
+
         return try await runDebateToVerdict(
             session: session,
             moderator: moderator,
@@ -602,6 +650,7 @@ public final class DebateOrchestrator: Sendable {
             modelLabels: modelLabels,
             openRouterKey: openRouterKey,
             isFollowUpRound: hadPriorVerdict,
+            resumingInterrupted: true,
             steeringInbox: steeringInbox,
             onEvent: onEvent
         )
@@ -1468,15 +1517,151 @@ public final class DebateOrchestrator: Sendable {
         }) {
             session.entries[updatedIdx] = .verdict(verdict)
         }
-        session.stage = .completed
         session.updatedAt = Date()
+        await onEvent(.sessionUpdated(session))
+
+        // Always conclude the task by synthesizing and presenting the Executive Summary & Full Document right in the app!
+        return try await synthesizeSessionPresentation(
+            into: session,
+            moderator: moderator,
+            debaters: debaters,
+            targetFolder: targetFolder,
+            extraFilesSummary: filesSummary,
+            wasWrappedUpEarly: shouldWrapUp,
+            effort: shouldWrapUp ? .low : .medium,
+            enqueueAudio: true,
+            openRouterKey: openRouterKey,
+            onEvent: onEvent
+        )
+    }
+
+    /// Synthesizes and appends a self-contained `SessionPresentationDocument` (Executive Summary + Full Report + Discovered Deliverables)
+    /// at the bottom of `session.entries` and triggers in-app document presentation.
+    public func synthesizeSessionPresentation(
+        into initialSession: DebateSession,
+        moderator: Persona,
+        debaters: [Persona],
+        targetFolder: String? = nil,
+        extraFilesSummary: [String] = [],
+        wasWrappedUpEarly: Bool = false,
+        effort: ReasoningEffort = .medium,
+        enqueueAudio: Bool = true,
+        openRouterKey: String? = nil,
+        onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
+    ) async throws -> DebateSession {
+        var session = initialSession
+        let effectiveWorkspace = targetFolder ?? session.workspacePath
+        let deliverables = DeliverableScanner.discoverDeliverables(
+            in: session,
+            targetFolder: effectiveWorkspace,
+            extraFilesSummary: extraFilesSummary
+        )
+        let excerpts = DeliverableScanner.readDeliverableExcerptsForSynthesis(deliverables)
+
+        session.stage = .synthesizingVerdict
         await onEvent(.activeThinkersChanged(
-            [],
-            statusLabel: shouldWrapUp
-                ? "Wrapped up per your direction in \(folderName)"
-                : "Build & verification complete in \(folderName)"
+            [moderator.id],
+            statusLabel: "\(moderator.name) is preparing the Executive Summary & Full Report…"
         ))
         await onEvent(.sessionUpdated(session))
+
+        var promptInput = buildTranscriptContext(for: session)
+        if !excerpts.isEmpty {
+            promptInput += "\n\n---\n\nON-DISK DELIVERABLE EXCERPTS (GROUND TRUTH FROM THIS SESSION):\n\(excerpts)"
+        }
+
+        var rawTitle = ""
+        var rawSpoken = ""
+        var rawSummary = ""
+        var rawFull = ""
+        var rawMetrics: [String] = []
+        var didSynthesizeWithAI = false
+
+        do {
+            let resp = try await callModel(ModelCallRequest(
+                provider: moderator.provider,
+                modelID: moderator.modelID,
+                effort: effort,
+                systemPrompt: DebatePrompts.finalPresentationSystemPrompt(
+                    moderator: moderator,
+                    debaters: debaters,
+                    mode: session.activeMode,
+                    workspacePath: effectiveWorkspace,
+                    wasWrappedUpEarly: wasWrappedUpEarly
+                ),
+                userPrompt: promptInput,
+                allowWebSearch: false,
+                toolPhase: .closedBook,
+                workspacePath: effectiveWorkspace,
+                openRouterAPIKey: openRouterKey
+            ), in: session)
+
+            if let json = JSONExtractor.parseObject(resp.rawText) {
+                rawTitle = (json["report_title"] as? String)
+                    ?? (json["headline"] as? String)
+                    ?? ""
+                rawSpoken = (json["spoken_announcement"] as? String)
+                    ?? (json["spoken_verdict"] as? String)
+                    ?? (json["spoken_take"] as? String)
+                    ?? ""
+                rawSummary = (json["summary_markdown"] as? String)
+                    ?? (json["recommendation"] as? String)
+                    ?? ""
+                rawFull = (json["full_document_markdown"] as? String) ?? ""
+                rawMetrics = (json["highlight_metrics"] as? [String])?
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty } ?? []
+                didSynthesizeWithAI = !rawSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !rawFull.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } else {
+                let cleaned = resp.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.count >= 160 {
+                    rawSummary = cleaned
+                    didSynthesizeWithAI = true
+                }
+            }
+        } catch is CancellationError {
+            throw ModelRunnerError.cancelled
+        } catch let err as ModelRunnerError {
+            if case .cancelled = err { throw err }
+            // Non-cancellation error during final report synthesis falls through to deterministic rich report assembly
+        } catch {
+            // Fall through to deterministic rich report assembly so completion never fails
+        }
+
+        let presentation = SessionReportAssembler.finalizePresentation(
+            author: moderator,
+            session: session,
+            title: rawTitle,
+            spokenAnnouncement: rawSpoken,
+            rawSummaryMarkdown: rawSummary,
+            rawFullDocumentMarkdown: rawFull,
+            highlightMetrics: rawMetrics,
+            deliverables: deliverables,
+            isAISynthesized: didSynthesizeWithAI
+        )
+
+        // Replace trailing presentation if regenerating on an existing completed session, otherwise append at the bottom
+        if let lastIdx = session.entries.indices.last,
+           case .presentation = session.entries[lastIdx] {
+            session.entries[lastIdx] = .presentation(presentation)
+        } else {
+            session.entries.append(.presentation(presentation))
+        }
+
+        session.stage = .completed
+        session.updatedAt = Date()
+        await onEvent(.activeThinkersChanged([], statusLabel: "Executive Summary & Full Report ready"))
+        await onEvent(.sessionUpdated(session))
+        if enqueueAudio && !presentation.spokenAnnouncement.isEmpty {
+            await onEvent(.enqueueSpeech(SpeechQueueItem(
+                id: presentation.id,
+                persona: moderator,
+                spokenText: presentation.spokenAnnouncement,
+                contextLabel: "Final Report · \(moderator.name)"
+            )))
+        }
+        await onEvent(.presentDocument(presentation))
         return session
     }
 
@@ -1491,6 +1676,7 @@ public final class DebateOrchestrator: Sendable {
         modelLabels: [String: String],
         openRouterKey: String?,
         isIncrementalFollowUp: Bool,
+        resumingInterrupted: Bool = false,
         steeringInbox: SteeringInbox?,
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
     ) async throws -> DebateSession {
@@ -1508,46 +1694,63 @@ public final class DebateOrchestrator: Sendable {
             session.title = Self.quickHeuristicTitle(from: firstPrompt)
         }
 
+        let cycleStartIdx = (session.entries.lastIndex {
+            if case .verdict = $0 { return true }
+            return false
+        }).map { $0 + 1 } ?? 0
+        let hasExistingHuddleTurns = resumingInterrupted && session.entries[cycleStartIdx...].contains {
+            if case .turn(let t) = $0 { return t.roundNumber == 1 }
+            return false
+        }
+
         // Drain any steering queued right before Huddle starts
         _ = await drainSteeringMessages(steeringInbox, into: &session, onEvent: onEvent)
 
-        // Phase 1: Fast Parallel Architecture & Workstream Huddle
-        session.stage = .debating
-        session.entries.append(.roundBanner(RoundBanner(
-            roundNumber: 1,
-            title: isIncrementalFollowUp ? "Build Huddle · Incremental Design" : "Phase 1 · Architecture & Workstream Huddle",
-            subtitle: "Specialists inspect \(folderName) in parallel and propose clean module boundaries"
-        )))
-        await onEvent(.activeThinkersChanged(
-            Set(debaters.map(\.id)),
-            statusLabel: "Huddle: Specialists inspecting \(folderName) & aligning on build architecture…"
-        ))
-        await onEvent(.sessionUpdated(session))
-
-        let huddleContext = buildTranscriptContext(for: session)
-        let (huddleTurns, huddleFailures) = try await runParallelBuildHuddle(
-            debaters: debaters,
-            transcriptContext: huddleContext,
-            session: session,
-            targetFolder: targetFolder,
-            modelLabels: modelLabels,
-            openRouterKey: openRouterKey
-        )
-        for note in huddleFailures {
-            session.entries.append(.systemNote(UUID(), note))
-        }
-        for turn in huddleTurns {
-            try Task.checkCancellation()
-            session.entries.append(.turn(turn))
-            session.updatedAt = Date()
-            await onEvent(.sessionUpdated(session))
-            if let speaker = debaters.first(where: { $0.id == turn.personaID }) {
-                await onEvent(.enqueueSpeech(SpeechQueueItem(
-                    id: turn.id,
-                    persona: speaker,
-                    spokenText: turn.spokenTake,
-                    contextLabel: "Huddle · \(speaker.name)"
+        // Phase 1: Fast Parallel Architecture & Workstream Huddle (skip on resume if Huddle already completed!)
+        if !hasExistingHuddleTurns {
+            session.stage = .debating
+            let hasHuddleBanner = session.entries[cycleStartIdx...].contains {
+                if case .roundBanner(let b) = $0 { return b.roundNumber == 1 }
+                return false
+            }
+            if !hasHuddleBanner {
+                session.entries.append(.roundBanner(RoundBanner(
+                    roundNumber: 1,
+                    title: isIncrementalFollowUp ? "Build Huddle · Incremental Design" : "Phase 1 · Architecture & Workstream Huddle",
+                    subtitle: "Specialists inspect \(folderName) in parallel and propose clean module boundaries"
                 )))
+            }
+            await onEvent(.activeThinkersChanged(
+                Set(debaters.map(\.id)),
+                statusLabel: "Huddle: Specialists inspecting \(folderName) & aligning on build architecture…"
+            ))
+            await onEvent(.sessionUpdated(session))
+
+            let huddleContext = buildTranscriptContext(for: session)
+            let (huddleTurns, huddleFailures) = try await runParallelBuildHuddle(
+                debaters: debaters,
+                transcriptContext: huddleContext,
+                session: session,
+                targetFolder: targetFolder,
+                modelLabels: modelLabels,
+                openRouterKey: openRouterKey
+            )
+            for note in huddleFailures {
+                session.entries.append(.systemNote(UUID(), note))
+            }
+            for turn in huddleTurns {
+                try Task.checkCancellation()
+                session.entries.append(.turn(turn))
+                session.updatedAt = Date()
+                await onEvent(.sessionUpdated(session))
+                if let speaker = debaters.first(where: { $0.id == turn.personaID }) {
+                    await onEvent(.enqueueSpeech(SpeechQueueItem(
+                        id: turn.id,
+                        persona: speaker,
+                        spokenText: turn.spokenTake,
+                        contextLabel: "Huddle · \(speaker.name)"
+                    )))
+                }
             }
         }
 
@@ -2186,6 +2389,7 @@ public final class DebateOrchestrator: Sendable {
         modelLabels: [String: String],
         openRouterKey: String?,
         isFollowUpRound: Bool,
+        resumingInterrupted: Bool = false,
         steeringInbox: SteeringInbox?,
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
     ) async throws -> DebateSession {
@@ -2202,9 +2406,21 @@ public final class DebateOrchestrator: Sendable {
             session.title = Self.quickHeuristicTitle(from: firstPrompt)
         }
 
+        let cycleStartIdx = (session.entries.lastIndex {
+            if case .verdict = $0 { return true }
+            return false
+        }).map { $0 + 1 } ?? 0
+
+        let hasRound1OpeningTurns = resumingInterrupted && session.entries[cycleStartIdx...].contains {
+            if case .turn(let t) = $0 { return t.roundNumber == 1 && t.stance != .moderating }
+            return false
+        }
+
+        var debateWrapUpRequested = false
+
         // Check for any live steering queued right before Round 1 starts
-        if let steeringInbox, steeringInbox.hasPending {
-            let (steered, _, _) = try await applyDebateSteeringIfNeeded(
+        if !hasRound1OpeningTurns, let steeringInbox, steeringInbox.hasPending {
+            let (steered, _, _, wrapUp) = try await applyDebateSteeringIfNeeded(
                 steeringInbox: steeringInbox,
                 into: session,
                 moderator: moderator,
@@ -2218,54 +2434,71 @@ public final class DebateOrchestrator: Sendable {
                 onEvent: onEvent
             )
             session = steered
+            if wrapUp { debateWrapUpRequested = true }
         }
 
-        // --- ROUND 1: Parallel Blind Research & Opening Stances ---
-        let r1Title = isFollowUpRound ? "Follow-Up Investigation & Positions" : "Round 1 · Blind Research & Opening Stances"
-        let r1Sub = session.hasFullCLITools
-            ? "Panelists inspect repos/context independently in parallel — zero anchoring"
-            : "Independent opening stances in parallel — zero anchoring"
-        session.entries.append(.roundBanner(RoundBanner(roundNumber: 1, title: r1Title, subtitle: r1Sub)))
-        await onEvent(.sessionUpdated(session))
+        // --- ROUND 1: Parallel Blind Research & Opening Stances (skipped on resume if Round 1 already ran!) ---
+        if !hasRound1OpeningTurns {
+            let hasRound1Banner = session.entries[cycleStartIdx...].contains {
+                if case .roundBanner(let b) = $0 { return b.roundNumber == 1 }
+                return false
+            }
+            if !hasRound1Banner {
+                let r1Title = isFollowUpRound ? "Follow-Up Investigation & Positions" : "Round 1 · Blind Research & Opening Stances"
+                let r1Sub = session.hasFullCLITools
+                    ? "Panelists inspect repos/context independently in parallel — zero anchoring"
+                    : "Independent opening stances in parallel — zero anchoring"
+                session.entries.append(.roundBanner(RoundBanner(roundNumber: 1, title: r1Title, subtitle: r1Sub)))
+                await onEvent(.sessionUpdated(session))
+            }
 
-        let baseContext = buildTranscriptContext(for: session)
-        await onEvent(.activeThinkersChanged(
-            Set(debaters.map(\.id)),
-            statusLabel: session.hasFullCLITools
-                ? "Round 1: Panelists inspecting context & forming independent stances…"
-                : "Round 1: Panelists forming independent positions…"
-        ))
+            let baseContext = buildTranscriptContext(for: session)
+            await onEvent(.activeThinkersChanged(
+                Set(debaters.map(\.id)),
+                statusLabel: session.hasFullCLITools
+                    ? "Round 1: Panelists inspecting context & forming independent stances…"
+                    : "Round 1: Panelists forming independent positions…"
+            ))
 
-        let (blindTurns, blindFailures) = try await runParallelBlindOpeningRound(
-            debaters: debaters,
-            transcriptContext: baseContext,
-            session: session,
-            modelLabels: modelLabels,
-            openRouterKey: openRouterKey
-        )
+            let (blindTurns, blindFailures) = try await runParallelBlindOpeningRound(
+                debaters: debaters,
+                transcriptContext: baseContext,
+                session: session,
+                modelLabels: modelLabels,
+                openRouterKey: openRouterKey
+            )
 
-        for failureNote in blindFailures {
-            session.entries.append(.systemNote(UUID(), failureNote))
+            for failureNote in blindFailures {
+                session.entries.append(.systemNote(UUID(), failureNote))
+            }
+
+            for turn in blindTurns {
+                try Task.checkCancellation()
+                session.entries.append(.turn(turn))
+                session.updatedAt = Date()
+                await onEvent(.sessionUpdated(session))
+                if let speaker = debaters.first(where: { $0.id == turn.personaID }) {
+                    await onEvent(.enqueueSpeech(SpeechQueueItem(
+                        id: turn.id,
+                        persona: speaker,
+                        spokenText: turn.spokenTake,
+                        contextLabel: "Round 1 · \(speaker.name)"
+                    )))
+                }
+            }
         }
 
-        for turn in blindTurns {
-            try Task.checkCancellation()
-            session.entries.append(.turn(turn))
-            session.updatedAt = Date()
-            await onEvent(.sessionUpdated(session))
-            if let speaker = debaters.first(where: { $0.id == turn.personaID }) {
-                await onEvent(.enqueueSpeech(SpeechQueueItem(
-                    id: turn.id,
-                    persona: speaker,
-                    spokenText: turn.spokenTake,
-                    contextLabel: "Round 1 · \(speaker.name)"
-                )))
+        let skipChairFloorOnResume = resumingInterrupted && session.entries[cycleStartIdx...].contains {
+            switch $0 {
+            case .turn(let t): return t.roundNumber >= 2 || (t.roundNumber == 1 && t.roundLabel == "Chair")
+            case .roundBanner(let b): return b.roundNumber >= 2
+            default: return false
             }
         }
 
         // --- CHAIR FLOOR DIRECTION (or immediate Live Steering if user steered during Round 1!) ---
-        if let steeringInbox, steeringInbox.hasPending {
-            let (steered, _, _) = try await applyDebateSteeringIfNeeded(
+        if !skipChairFloorOnResume, let steeringInbox, steeringInbox.hasPending {
+            let (steered, _, _, wrapUp) = try await applyDebateSteeringIfNeeded(
                 steeringInbox: steeringInbox,
                 into: session,
                 moderator: moderator,
@@ -2279,7 +2512,8 @@ public final class DebateOrchestrator: Sendable {
                 onEvent: onEvent
             )
             session = steered
-        } else if !isFollowUpRound && debaters.count >= 2 {
+            if wrapUp { debateWrapUpRequested = true }
+        } else if !skipChairFloorOnResume && !isFollowUpRound && debaters.count >= 2 {
             try Task.checkCancellation()
             await onEvent(.activeThinkersChanged([moderator.id], statusLabel: "\(moderator.name) is framing the clash on the floor…"))
             let r1Board = buildTranscriptContext(for: session)
@@ -2349,7 +2583,27 @@ public final class DebateOrchestrator: Sendable {
         var targetRebuttalCount = initialRebuttalCount
         var rebuttalIdx = 1
 
-        while rebuttalIdx <= targetRebuttalCount {
+        if resumingInterrupted {
+            let maxStartedRound: Int = session.entries[cycleStartIdx...].reduce(0) { acc, entry in
+                switch entry {
+                case .turn(let t) where t.roundNumber >= 2 && t.roundNumber < 90:
+                    return max(acc, t.roundNumber)
+                case .roundBanner(let b) where b.roundNumber >= 2 && b.roundNumber < 90:
+                    return max(acc, b.roundNumber)
+                default:
+                    return acc
+                }
+            }
+            if maxStartedRound >= 2 {
+                let resumedRebuttalIdx = max(1, maxStartedRound - 1)
+                if resumedRebuttalIdx > targetRebuttalCount && targetRebuttalCount < hardMaxRounds {
+                    targetRebuttalCount = min(hardMaxRounds, resumedRebuttalIdx)
+                }
+                rebuttalIdx = resumedRebuttalIdx
+            }
+        }
+
+        while rebuttalIdx <= targetRebuttalCount && !debateWrapUpRequested {
             try Task.checkCancellation()
             let roundNum = rebuttalIdx + 1
             var isFinal = (rebuttalIdx == targetRebuttalCount)
@@ -2375,21 +2629,42 @@ public final class DebateOrchestrator: Sendable {
                     : "Panelists challenge each other directly and answer face-to-face"
             }()
 
-            session.entries.append(.roundBanner(RoundBanner(roundNumber: roundNum, title: bannerTitle, subtitle: bannerSub)))
-            await onEvent(.sessionUpdated(session))
+            let hasBannerForRound = session.entries[cycleStartIdx...].contains {
+                if case .roundBanner(let b) = $0 { return b.roundNumber == roundNum }
+                return false
+            }
+            if !hasBannerForRound {
+                session.entries.append(.roundBanner(RoundBanner(roundNumber: roundNum, title: bannerTitle, subtitle: bannerSub)))
+                await onEvent(.sessionUpdated(session))
+            }
 
-            var roundTurns: [DebateTurn] = []
-            var directRepliesTriggered = 0
+            let existingScheduledTurns: [DebateTurn] = resumingInterrupted
+                ? session.entries[cycleStartIdx...].compactMap { entry in
+                    guard case .turn(let t) = entry,
+                          t.roundNumber == roundNum,
+                          t.roundLabel == "Round \(roundNum)" else { return nil }
+                    return t
+                }
+                : []
+            let completedDebaterIDsInRound = Set(existingScheduledTurns.map(\.personaID))
+            var roundTurns: [DebateTurn] = existingScheduledTurns
+            var directRepliesTriggered = (resumingInterrupted && session.entries[cycleStartIdx...].contains {
+                if case .turn(let t) = $0 { return t.roundNumber == roundNum && t.roundLabel == "Direct Exchange" }
+                return false
+            }) ? 1 : 0
             var roundHadSteering = false
             let orderedDebaters = rotate(debaters, by: rebuttalIdx)
 
             for (debaterIdx, debater) in orderedDebaters.enumerated() {
                 try Task.checkCancellation()
+                if completedDebaterIDsInRound.contains(debater.id) {
+                    continue
+                }
                 let nextDebaterID = (debaterIdx + 1 < orderedDebaters.count) ? orderedDebaters[debaterIdx + 1].id : nil
 
                 // Check for live steering right before this debater takes the floor
                 if let steeringInbox, steeringInbox.hasPending {
-                    let (steered, didSteer, wantsExtra) = try await applyDebateSteeringIfNeeded(
+                    let (steered, didSteer, wantsExtra, wrapUp) = try await applyDebateSteeringIfNeeded(
                         steeringInbox: steeringInbox,
                         into: session,
                         moderator: moderator,
@@ -2403,6 +2678,10 @@ public final class DebateOrchestrator: Sendable {
                         onEvent: onEvent
                     )
                     session = steered
+                    if wrapUp {
+                        debateWrapUpRequested = true
+                        break
+                    }
                     if didSteer {
                         roundHadSteering = true
                         if wantsExtra && isFinal && targetRebuttalCount < hardMaxRounds {
@@ -2470,7 +2749,7 @@ public final class DebateOrchestrator: Sendable {
                 // If steering arrived, pass it immediately to the Chair before any pre-steering peer exchange runs.
                 var steeredRightAfterTurn = false
                 if let steeringInbox, steeringInbox.hasPending {
-                    let (steered, didSteer, wantsExtra) = try await applyDebateSteeringIfNeeded(
+                    let (steered, didSteer, wantsExtra, wrapUp) = try await applyDebateSteeringIfNeeded(
                         steeringInbox: steeringInbox,
                         into: session,
                         moderator: moderator,
@@ -2484,6 +2763,10 @@ public final class DebateOrchestrator: Sendable {
                         onEvent: onEvent
                     )
                     session = steered
+                    if wrapUp {
+                        debateWrapUpRequested = true
+                        break
+                    }
                     if didSteer {
                         steeredRightAfterTurn = true
                         roundHadSteering = true
@@ -2512,46 +2795,53 @@ public final class DebateOrchestrator: Sendable {
                     ))
 
                     let replyBoard = buildTranscriptContext(for: session)
-                    let replyResp = try await callModel(ModelCallRequest(
-                        provider: challengedPeer.provider,
-                        modelID: challengedPeer.modelID,
-                        effort: challengedPeer.effort,
-                        systemPrompt: DebatePrompts.peerDirectReplyPrompt(
-                            responder: challengedPeer,
-                            challengerName: debater.name,
-                            question: peerQuestion,
+                    do {
+                        let replyResp = try await callModel(ModelCallRequest(
+                            provider: challengedPeer.provider,
+                            modelID: challengedPeer.modelID,
+                            effort: challengedPeer.effort,
+                            systemPrompt: DebatePrompts.peerDirectReplyPrompt(
+                                responder: challengedPeer,
+                                challengerName: debater.name,
+                                question: peerQuestion,
+                                workspacePath: session.workspacePath,
+                                toolsEnabled: session.hasFullCLITools
+                            ),
+                            userPrompt: replyBoard,
+                            allowWebSearch: session.allowWebSearch,
+                            toolPhase: researchPhase(for: session),
                             workspacePath: session.workspacePath,
-                            toolsEnabled: session.hasFullCLITools
-                        ),
-                        userPrompt: replyBoard,
-                        allowWebSearch: session.allowWebSearch,
-                        toolPhase: researchPhase(for: session),
-                        workspacePath: session.workspacePath,
-                        openRouterAPIKey: openRouterKey
-                    ), in: session)
+                            openRouterAPIKey: openRouterKey
+                        ), in: session)
 
-                    let replyTurn = parseDebateTurn(
-                        raw: replyResp.rawText,
-                        durationMs: replyResp.durationMs,
-                        roundNumber: roundNum,
-                        roundLabel: "Direct Exchange",
-                        persona: challengedPeer,
-                        modelLabel: modelLabels[challengedPeer.modelID] ?? challengedPeer.modelID,
-                        defaultStance: .replying
-                    )
-                    session.entries.append(.turn(replyTurn))
-                    session.updatedAt = Date()
-                    await onEvent(.sessionUpdated(session))
-                    await onEvent(.enqueueSpeech(SpeechQueueItem(
-                        id: replyTurn.id,
-                        persona: challengedPeer,
-                        spokenText: replyTurn.spokenTake,
-                        contextLabel: "\(challengedPeer.name) → \(debater.name)"
-                    )))
+                        let replyTurn = parseDebateTurn(
+                            raw: replyResp.rawText,
+                            durationMs: replyResp.durationMs,
+                            roundNumber: roundNum,
+                            roundLabel: "Direct Exchange",
+                            persona: challengedPeer,
+                            modelLabel: modelLabels[challengedPeer.modelID] ?? challengedPeer.modelID,
+                            defaultStance: .replying
+                        )
+                        session.entries.append(.turn(replyTurn))
+                        session.updatedAt = Date()
+                        await onEvent(.sessionUpdated(session))
+                        await onEvent(.enqueueSpeech(SpeechQueueItem(
+                            id: replyTurn.id,
+                            persona: challengedPeer,
+                            spokenText: replyTurn.spokenTake,
+                            contextLabel: "\(challengedPeer.name) → \(debater.name)"
+                        )))
+                    } catch {
+                        if Task.isCancelled { throw ModelRunnerError.cancelled }
+                        if case ModelRunnerError.cancelled = error { throw error }
+                        session.entries.append(.systemNote(UUID(), "\(challengedPeer.name) skipped direct reply: \(error.localizedDescription)"))
+                        await onEvent(.sessionUpdated(session))
+                    }
 
                     // Check again immediately after Direct Exchange finishes
                     if let steeringInbox, steeringInbox.hasPending {
-                        let (steered, didSteer, wantsExtra) = try await applyDebateSteeringIfNeeded(
+                        let (steered, didSteer, wantsExtra, wrapUp) = try await applyDebateSteeringIfNeeded(
                             steeringInbox: steeringInbox,
                             into: session,
                             moderator: moderator,
@@ -2565,6 +2855,10 @@ public final class DebateOrchestrator: Sendable {
                             onEvent: onEvent
                         )
                         session = steered
+                        if wrapUp {
+                            debateWrapUpRequested = true
+                            break
+                        }
                         if didSteer {
                             roundHadSteering = true
                             if wantsExtra && isFinal && targetRebuttalCount < hardMaxRounds {
@@ -2574,6 +2868,10 @@ public final class DebateOrchestrator: Sendable {
                         }
                     }
                 }
+            }
+
+            if debateWrapUpRequested {
+                break
             }
 
             let allConverged = !roundHadSteering && !roundTurns.isEmpty && roundTurns.allSatisfy {
@@ -2587,7 +2885,7 @@ public final class DebateOrchestrator: Sendable {
             if untilConsensus && !isFinal && rebuttalIdx >= 2 && debaters.count >= 2 {
                 try Task.checkCancellation()
                 if let steeringInbox, steeringInbox.hasPending {
-                    let (steered, _, _) = try await applyDebateSteeringIfNeeded(
+                    let (steered, _, _, wrapUp) = try await applyDebateSteeringIfNeeded(
                         steeringInbox: steeringInbox,
                         into: session,
                         moderator: moderator,
@@ -2601,6 +2899,7 @@ public final class DebateOrchestrator: Sendable {
                         onEvent: onEvent
                     )
                     session = steered
+                    if wrapUp { break }
                 } else {
                     await onEvent(.activeThinkersChanged(
                         [moderator.id],
@@ -2674,7 +2973,7 @@ public final class DebateOrchestrator: Sendable {
 
         // Check for any steering right before Verdict synthesis
         if let steeringInbox, steeringInbox.hasPending {
-            let (steered, _, wantsExtra) = try await applyDebateSteeringIfNeeded(
+            let (steered, _, wantsExtra, _) = try await applyDebateSteeringIfNeeded(
                 steeringInbox: steeringInbox,
                 into: session,
                 moderator: moderator,
@@ -2726,7 +3025,7 @@ public final class DebateOrchestrator: Sendable {
 
         // If the user sent live steering while the Verdict was mid-generation, incorporate it before finalizing!
         if let steeringInbox, steeringInbox.hasPending {
-            let (steered, _, wantsExtra) = try await applyDebateSteeringIfNeeded(
+            let (steered, _, wantsExtra, _) = try await applyDebateSteeringIfNeeded(
                 steeringInbox: steeringInbox,
                 into: session,
                 moderator: moderator,
@@ -2774,11 +3073,8 @@ public final class DebateOrchestrator: Sendable {
 
         let verdict = parseVerdict(raw: verdictResp.rawText, moderator: moderator, debaters: debaters)
         session.entries.append(.verdict(verdict))
-        session.stage = .completed
         session.updatedAt = Date()
 
-        await onEvent(.activeThinkersChanged([], statusLabel: "Co-Signed Verdict ready"))
-        await onEvent(.sessionUpdated(session))
         await onEvent(.enqueueSpeech(SpeechQueueItem(
             id: verdict.id,
             persona: moderator,
@@ -2791,6 +3087,7 @@ public final class DebateOrchestrator: Sendable {
            verdict.shouldAutoExecute == true,
            let assignments = verdict.executionAssignments,
            !assignments.isEmpty {
+            await onEvent(.sessionUpdated(session))
             return try await executeVerdictPlan(
                 verdictID: verdict.id,
                 into: session,
@@ -2803,6 +3100,27 @@ public final class DebateOrchestrator: Sendable {
                 onEvent: onEvent
             )
         }
+
+        // Pure Debate Completion: Assemble & present the full formatted Executive Summary + Full Deliberation Document right in-app!
+        let debateDeliverables = DeliverableScanner.discoverDeliverables(in: session)
+        let presentation = SessionReportAssembler.finalizePresentation(
+            author: moderator,
+            session: session,
+            title: verdict.headline,
+            spokenAnnouncement: verdict.spokenVerdict,
+            rawSummaryMarkdown: verdict.summaryMarkdown ?? "",
+            rawFullDocumentMarkdown: verdict.fullDocumentMarkdown ?? "",
+            highlightMetrics: verdict.highlightMetrics ?? [],
+            deliverables: debateDeliverables,
+            isAISynthesized: (verdict.summaryMarkdown != nil || verdict.fullDocumentMarkdown != nil)
+        )
+        session.entries.append(.presentation(presentation))
+        session.stage = .completed
+        session.updatedAt = Date()
+
+        await onEvent(.activeThinkersChanged([], statusLabel: "Co-Signed Verdict & Full Report ready"))
+        await onEvent(.sessionUpdated(session))
+        await onEvent(.presentDocument(presentation))
 
         return session
     }
@@ -2941,7 +3259,7 @@ public final class DebateOrchestrator: Sendable {
 
         // If user sent live steering while the direct reply was running, let the Chair address it immediately!
         if let steeringInbox, steeringInbox.hasPending {
-            let (steered, _, _) = try await applyDebateSteeringIfNeeded(
+            let (steered, _, _, _) = try await applyDebateSteeringIfNeeded(
                 steeringInbox: steeringInbox,
                 into: session,
                 moderator: moderator,
@@ -3008,13 +3326,15 @@ public final class DebateOrchestrator: Sendable {
         modelLabels: [String: String],
         openRouterKey: String?,
         onEvent: @escaping @Sendable (OrchestratorEvent) async -> Void
-    ) async throws -> (session: DebateSession, handledSteering: Bool, needsExtraRound: Bool) {
+    ) async throws -> (session: DebateSession, handledSteering: Bool, needsExtraRound: Bool, shouldWrapUp: Bool) {
         var session = initialSession
         let drained = await drainSteeringMessages(steeringInbox, into: &session, onEvent: onEvent)
         let steeringTexts = Self.formatSteeringTexts(drained)
         guard !steeringTexts.isEmpty else {
-            return (session, false, false)
+            return (session, false, false, false)
         }
+
+        let userRequestedWrapUp = steeringTexts.contains { UserPromptMessage.isWrapUpDirective($0) }
 
         try Task.checkCancellation()
         session.stage = .debating
@@ -3024,26 +3344,37 @@ public final class DebateOrchestrator: Sendable {
         ))
         await onEvent(.sessionUpdated(session))
 
-        let steerResp = try await callModel(ModelCallRequest(
-            provider: moderator.provider,
-            modelID: moderator.modelID,
-            effort: .low,
-            systemPrompt: DebatePrompts.chairLiveSteeringPrompt(
-                moderator: moderator,
-                debaters: debaters,
-                steeringTexts: steeringTexts,
-                isNearEndOfDebate: isNearEndOfDebate
-            ),
-            userPrompt: buildTranscriptContext(for: session),
-            allowWebSearch: false,
-            toolPhase: .closedBook,
-            workspacePath: session.workspacePath,
-            openRouterAPIKey: openRouterKey
-        ), in: session)
+        let steerResp: ModelCallResponse
+        do {
+            steerResp = try await callModel(ModelCallRequest(
+                provider: moderator.provider,
+                modelID: moderator.modelID,
+                effort: .low,
+                systemPrompt: DebatePrompts.chairLiveSteeringPrompt(
+                    moderator: moderator,
+                    debaters: debaters,
+                    steeringTexts: steeringTexts,
+                    isNearEndOfDebate: isNearEndOfDebate
+                ),
+                userPrompt: buildTranscriptContext(for: session),
+                allowWebSearch: false,
+                toolPhase: .closedBook,
+                workspacePath: session.workspacePath,
+                openRouterAPIKey: openRouterKey
+            ), in: session)
+        } catch {
+            if Task.isCancelled { throw ModelRunnerError.cancelled }
+            if case ModelRunnerError.cancelled = error { throw error }
+            if userRequestedWrapUp {
+                return (session, true, false, true)
+            }
+            session.entries.append(.systemNote(UUID(), "\(moderator.name) skipped live steering summary (panelists will still read your note directly): \(error.localizedDescription)"))
+            await onEvent(.sessionUpdated(session))
+            return (session, true, false, false)
+        }
 
         let parsed = JSONExtractor.parseObject(steerResp.rawText)
         let explicitWrapUp = (parsed?["stop_and_wrap_up"] as? Bool) ?? false
-        let userRequestedWrapUp = steeringTexts.contains { UserPromptMessage.isWrapUpDirective($0) }
         let isWrapUp = explicitWrapUp || userRequestedWrapUp
         let needsExtra = isWrapUp ? false : ((parsed?["needs_extra_round"] as? Bool) ?? false)
 
@@ -3079,44 +3410,51 @@ public final class DebateOrchestrator: Sendable {
                 [targetPeer.id],
                 statusLabel: "\(targetPeer.name) is answering \(moderator.name)'s steered question…"
             ))
-            let replyResp = try await callModel(ModelCallRequest(
-                provider: targetPeer.provider,
-                modelID: targetPeer.modelID,
-                effort: targetPeer.effort,
-                systemPrompt: DebatePrompts.peerDirectReplyPrompt(
-                    responder: targetPeer,
-                    challengerName: moderator.name,
-                    question: peerQ,
+            do {
+                let replyResp = try await callModel(ModelCallRequest(
+                    provider: targetPeer.provider,
+                    modelID: targetPeer.modelID,
+                    effort: targetPeer.effort,
+                    systemPrompt: DebatePrompts.peerDirectReplyPrompt(
+                        responder: targetPeer,
+                        challengerName: moderator.name,
+                        question: peerQ,
+                        workspacePath: session.workspacePath,
+                        toolsEnabled: session.hasFullCLITools
+                    ),
+                    userPrompt: buildTranscriptContext(for: session),
+                    allowWebSearch: session.allowWebSearch,
+                    toolPhase: researchPhase(for: session),
                     workspacePath: session.workspacePath,
-                    toolsEnabled: session.hasFullCLITools
-                ),
-                userPrompt: buildTranscriptContext(for: session),
-                allowWebSearch: session.allowWebSearch,
-                toolPhase: researchPhase(for: session),
-                workspacePath: session.workspacePath,
-                openRouterAPIKey: openRouterKey
-            ), in: session)
-            let replyTurn = parseDebateTurn(
-                raw: replyResp.rawText,
-                durationMs: replyResp.durationMs,
-                roundNumber: roundNumber,
-                roundLabel: "Steered Reply",
-                persona: targetPeer,
-                modelLabel: modelLabels[targetPeer.modelID] ?? targetPeer.modelID,
-                defaultStance: .replying
-            )
-            session.entries.append(.turn(replyTurn))
-            session.updatedAt = Date()
-            await onEvent(.sessionUpdated(session))
-            await onEvent(.enqueueSpeech(SpeechQueueItem(
-                id: replyTurn.id,
-                persona: targetPeer,
-                spokenText: replyTurn.spokenTake,
-                contextLabel: "\(targetPeer.name) → \(moderator.name)"
-            )))
+                    openRouterAPIKey: openRouterKey
+                ), in: session)
+                let replyTurn = parseDebateTurn(
+                    raw: replyResp.rawText,
+                    durationMs: replyResp.durationMs,
+                    roundNumber: roundNumber,
+                    roundLabel: "Steered Reply",
+                    persona: targetPeer,
+                    modelLabel: modelLabels[targetPeer.modelID] ?? targetPeer.modelID,
+                    defaultStance: .replying
+                )
+                session.entries.append(.turn(replyTurn))
+                session.updatedAt = Date()
+                await onEvent(.sessionUpdated(session))
+                await onEvent(.enqueueSpeech(SpeechQueueItem(
+                    id: replyTurn.id,
+                    persona: targetPeer,
+                    spokenText: replyTurn.spokenTake,
+                    contextLabel: "\(targetPeer.name) → \(moderator.name)"
+                )))
+            } catch {
+                if Task.isCancelled { throw ModelRunnerError.cancelled }
+                if case ModelRunnerError.cancelled = error { throw error }
+                session.entries.append(.systemNote(UUID(), "\(targetPeer.name) skipped steered reply: \(error.localizedDescription)"))
+                await onEvent(.sessionUpdated(session))
+            }
         }
 
-        return (session, true, needsExtra)
+        return (session, true, needsExtra, isWrapUp)
     }
 
     private func runSingleSteeredRebuttalPass(
@@ -3141,26 +3479,35 @@ public final class DebateOrchestrator: Sendable {
         for debater in debaters {
             try Task.checkCancellation()
             await onEvent(.activeThinkersChanged([debater.id], statusLabel: "Round \(roundNumber): \(debater.name) is addressing your steering…"))
-            let resp = try await callModel(ModelCallRequest(
-                provider: debater.provider,
-                modelID: debater.modelID,
-                effort: debater.effort,
-                systemPrompt: DebatePrompts.rebuttalSystemPrompt(
-                    debater: debater,
-                    allDebaters: debaters,
-                    moderatorName: moderator.name,
-                    roundNumber: roundNumber,
-                    isFinalRebuttal: true,
-                    untilConsensusMode: false,
+            let resp: ModelCallResponse
+            do {
+                resp = try await callModel(ModelCallRequest(
+                    provider: debater.provider,
+                    modelID: debater.modelID,
+                    effort: debater.effort,
+                    systemPrompt: DebatePrompts.rebuttalSystemPrompt(
+                        debater: debater,
+                        allDebaters: debaters,
+                        moderatorName: moderator.name,
+                        roundNumber: roundNumber,
+                        isFinalRebuttal: true,
+                        untilConsensusMode: false,
+                        workspacePath: session.workspacePath,
+                        toolsEnabled: session.hasFullCLITools
+                    ),
+                    userPrompt: buildTranscriptContext(for: session),
+                    allowWebSearch: session.allowWebSearch,
+                    toolPhase: researchPhase(for: session),
                     workspacePath: session.workspacePath,
-                    toolsEnabled: session.hasFullCLITools
-                ),
-                userPrompt: buildTranscriptContext(for: session),
-                allowWebSearch: session.allowWebSearch,
-                toolPhase: researchPhase(for: session),
-                workspacePath: session.workspacePath,
-                openRouterAPIKey: openRouterKey
-            ), in: session)
+                    openRouterAPIKey: openRouterKey
+                ), in: session)
+            } catch {
+                if Task.isCancelled { throw ModelRunnerError.cancelled }
+                if case ModelRunnerError.cancelled = error { throw error }
+                session.entries.append(.systemNote(UUID(), "\(debater.name) skipped Round \(roundNumber): \(error.localizedDescription)"))
+                await onEvent(.sessionUpdated(session))
+                continue
+            }
             let turn = parseDebateTurn(
                 raw: resp.rawText,
                 durationMs: resp.durationMs,
@@ -3181,7 +3528,7 @@ public final class DebateOrchestrator: Sendable {
             )))
 
             if let steeringInbox, steeringInbox.hasPending {
-                let (steered, _, _) = try await applyDebateSteeringIfNeeded(
+                let (steered, _, _, wrapUp) = try await applyDebateSteeringIfNeeded(
                     steeringInbox: steeringInbox,
                     into: session,
                     moderator: moderator,
@@ -3195,6 +3542,7 @@ public final class DebateOrchestrator: Sendable {
                     onEvent: onEvent
                 )
                 session = steered
+                if wrapUp { break }
             }
         }
         return session
@@ -3231,23 +3579,35 @@ public final class DebateOrchestrator: Sendable {
         ))
         await onEvent(.sessionUpdated(session))
 
-        let steerResp = try await callModel(ModelCallRequest(
-            provider: moderator.provider,
-            modelID: moderator.modelID,
-            effort: .low,
-            systemPrompt: DebatePrompts.buildLiveSteeringPrompt(
-                moderator: moderator,
-                debaters: debaters,
-                steeringTexts: steeringTexts,
-                remainingAssignments: userRequestedWrapUp ? [] : remainingAssignments,
-                workspacePath: targetFolder
-            ),
-            userPrompt: buildTranscriptContext(for: session),
-            allowWebSearch: false,
-            toolPhase: .closedBook,
-            workspacePath: targetFolder,
-            openRouterAPIKey: openRouterKey
-        ), in: session)
+        let steerResp: ModelCallResponse
+        do {
+            steerResp = try await callModel(ModelCallRequest(
+                provider: moderator.provider,
+                modelID: moderator.modelID,
+                effort: .low,
+                systemPrompt: DebatePrompts.buildLiveSteeringPrompt(
+                    moderator: moderator,
+                    debaters: debaters,
+                    steeringTexts: steeringTexts,
+                    remainingAssignments: userRequestedWrapUp ? [] : remainingAssignments,
+                    workspacePath: targetFolder
+                ),
+                userPrompt: buildTranscriptContext(for: session),
+                allowWebSearch: false,
+                toolPhase: .closedBook,
+                workspacePath: targetFolder,
+                openRouterAPIKey: openRouterKey
+            ), in: session)
+        } catch {
+            if Task.isCancelled { throw ModelRunnerError.cancelled }
+            if case ModelRunnerError.cancelled = error { throw error }
+            if userRequestedWrapUp {
+                return (session, true, true, [], "Stopped immediately per your steering.")
+            }
+            session.entries.append(.systemNote(UUID(), "\(moderator.name) skipped build steering summary: \(error.localizedDescription)"))
+            await onEvent(.sessionUpdated(session))
+            return (session, true, false, Self.partitionIntoParallelWaves(remainingAssignments, workspaceRoot: targetFolder), nil)
+        }
 
         let steerTurn = parseDebateTurn(
             raw: steerResp.rawText,
@@ -3444,6 +3804,11 @@ public final class DebateOrchestrator: Sendable {
             let rawCosigned = (json["cosigned_by"] as? [String]) ?? debaters.map(\.name)
             let thought = (json["supporting_notes"] as? String) ?? (json["thought_process"] as? String) ?? ""
             let autoExec = (json["should_auto_execute"] as? Bool) ?? false
+            let summaryMD = (json["summary_markdown"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fullDocMD = (json["full_document_markdown"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let metrics = (json["highlight_metrics"] as? [String])?
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
 
             var cosignedIDs: [UUID] = []
             var cosignedNames: [String] = []
@@ -3510,7 +3875,10 @@ public final class DebateOrchestrator: Sendable {
                 moderatorThoughtProcess: thought,
                 shouldAutoExecute: autoExec,
                 executionAssignments: assignments.isEmpty ? nil : assignments,
-                wasExecuted: false
+                wasExecuted: false,
+                summaryMarkdown: summaryMD,
+                fullDocumentMarkdown: fullDocMD,
+                highlightMetrics: metrics
             )
         }
 
@@ -3605,6 +3973,8 @@ public final class DebateOrchestrator: Sendable {
                     }.joined(separator: "\n")
                 }
                 sections.append(vBlock)
+            case .presentation(let doc):
+                sections.append("PRESENTED EXECUTIVE SUMMARY (\(doc.title)):\n\(doc.summaryMarkdown)")
             case .systemNote:
                 break
             }
@@ -3902,7 +4272,17 @@ public final class DebateOrchestrator: Sendable {
 
         let requestedEffort = (dict["effort"] as? String)
             .flatMap { ReasoningEffort(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
-        let chosenEffort: ReasoningEffort = requestedEffort ?? .high
+        let inferredEmbeddedEffort: ReasoningEffort? = {
+            guard chosenProvider == .agy else { return nil }
+            let lowerModel = chosenModelID.lowercased()
+            if lowerModel.hasSuffix("-xhigh") { return .xhigh }
+            if lowerModel.hasSuffix("-max") { return .max }
+            if lowerModel.hasSuffix("-high") { return .high }
+            if lowerModel.hasSuffix("-medium") { return .medium }
+            if lowerModel.hasSuffix("-low") { return .low }
+            return nil
+        }()
+        let chosenEffort: ReasoningEffort = inferredEmbeddedEffort ?? requestedEffort ?? .high
 
         let rawSpecialties = (dict["task_specialties"] as? [String])?
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

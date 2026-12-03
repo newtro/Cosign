@@ -373,7 +373,33 @@ public final class LiveCLIRunner: ModelRunnerProtocol, @unchecked Sendable {
 
     // MARK: - AGY (Gemini Ultra Subscription CLI)
 
+    public static func agyModelDisallowsEffortFlag(_ modelID: String) -> Bool {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["-low", "-medium", "-high", "-xhigh", "-max"].contains(where: { lower.hasSuffix($0) }) {
+            return true
+        }
+        if lower.contains("orchestrator") {
+            return true
+        }
+        return false
+    }
+
+    public static func isAGYEffortFlagConflict(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("conflicts with --effort")
+            || lower.contains("--effort is not supported")
+    }
+
     private func callAGY(_ req: ModelCallRequest) async throws -> String {
+        let omitEffort = Self.agyModelDisallowsEffortFlag(req.modelID)
+        do {
+            return try await callAGYOnce(req, omitEffort: omitEffort)
+        } catch let ModelRunnerError.processFailed(msg) where !omitEffort && Self.isAGYEffortFlagConflict(msg) {
+            return try await callAGYOnce(req, omitEffort: true)
+        }
+    }
+
+    private func callAGYOnce(_ req: ModelCallRequest, omitEffort: Bool) async throws -> String {
         guard let binary = BinaryLocator.findBinary("agy", home: realHome) else {
             throw ModelRunnerError.binaryNotFound(.agy)
         }
@@ -403,7 +429,11 @@ public final class LiveCLIRunner: ModelRunnerProtocol, @unchecked Sendable {
         var args = [
             "-p", fullPrompt,
             "--model", req.modelID,
-            "--effort", req.effort.rawValue,
+        ]
+        if !omitEffort {
+            args += ["--effort", req.effort.rawValue]
+        }
+        args += [
             "--output-format", "json",
             "--disable-slash-commands",
         ]
@@ -427,7 +457,7 @@ public final class LiveCLIRunner: ModelRunnerProtocol, @unchecked Sendable {
                 args += ["--add-dir", dir]
             }
         case .coordinatedReadWrite:
-            args += ["--dangerously-skip-permissions", "--mode", "auto"]
+            args += ["--dangerously-skip-permissions"]
             for extra in WorkspaceResolver.additionalRepoRoots(excluding: cwd.path, home: realHome) {
                 args += ["--add-dir", extra]
             }
@@ -444,19 +474,40 @@ public final class LiveCLIRunner: ModelRunnerProtocol, @unchecked Sendable {
             label: "agy/\(req.modelID)"
         )
 
-        guard let data = out.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let json = Self.extractAGYJSONObject(from: out) else {
             let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
             throw ModelRunnerError.emptyResponse("agy/\(req.modelID)")
         }
         if let status = json["status"] as? String, status != "SUCCESS" {
+            let detail = (json["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !detail.isEmpty {
+                throw ModelRunnerError.processFailed("Gemini (\(req.modelID)) \(status): \(detail)")
+            }
             throw ModelRunnerError.processFailed("Gemini (\(req.modelID)) status \(status)")
         }
         guard let response = (json["response"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !response.isEmpty else {
             throw ModelRunnerError.emptyResponse("agy/\(req.modelID)")
         }
         return response
+    }
+
+    private static func extractAGYJSONObject(from rawOutput: String) -> [String: Any]? {
+        if let data = rawOutput.data(using: .utf8),
+           let direct = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return direct
+        }
+        for rawLine in rawOutput.components(separatedBy: .newlines).reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("{"), line.hasSuffix("}"),
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["status"] != nil || obj["response"] != nil) else {
+                continue
+            }
+            return obj
+        }
+        return nil
     }
 
     // MARK: - Optional OpenRouter

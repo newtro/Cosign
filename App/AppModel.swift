@@ -5,6 +5,11 @@ import CosignVoice
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum StudioCanvasViewMode: String, CaseIterable {
+    case conversation
+    case report
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var personas: [Persona]
@@ -35,6 +40,8 @@ final class AppModel: ObservableObject {
     @Published var pendingAttachmentsBySession: [UUID: [ChatImageAttachment]] = [:]
     @Published var pendingSteeringBySession: [UUID: [UserPromptMessage]] = [:]
     @Published var activePreviewAttachment: ChatImageAttachment?
+    @Published var activeCanvasViewMode: StudioCanvasViewMode = .conversation
+    @Published var activeReportTab: ReportSectionTab = .summary
 
     let store: SessionStore
     let voiceEngine: VoiceEngine
@@ -238,6 +245,8 @@ final class AppModel: ObservableObject {
         }
         sessions.insert(fresh, at: 0)
         selectedSessionID = fresh.id
+        activeCanvasViewMode = .conversation
+        activeReportTab = .summary
         lastErrorBanner = nil
         store.saveSession(fresh)
     }
@@ -251,6 +260,8 @@ final class AppModel: ObservableObject {
         guard selectedSessionID != id else { return }
         NSApp.keyWindow?.makeFirstResponder(nil)
         selectedSessionID = id
+        activeCanvasViewMode = .conversation
+        activeReportTab = .summary
         lastErrorBanner = nil
     }
 
@@ -669,6 +680,7 @@ final class AppModel: ObservableObject {
         }
 
         pendingAttachmentsBySession[session.id] = nil
+        activeCanvasViewMode = .conversation
         lastErrorBanner = nil
         voiceEngine.stopAll()
 
@@ -870,6 +882,7 @@ final class AppModel: ObservableObject {
 
     func resumeCurrentSession() {
         guard let session = currentSession, !session.stage.isBusy else { return }
+        activeCanvasViewMode = .conversation
         lastErrorBanner = nil
         voiceEngine.stopAll()
 
@@ -931,6 +944,7 @@ final class AppModel: ObservableObject {
         session.hasExplicitBuildFolder = true
         updateSessionInPlace(session)
 
+        activeCanvasViewMode = .conversation
         lastErrorBanner = nil
         voiceEngine.stopAll()
 
@@ -1010,6 +1024,78 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func effectivePresentation(for session: DebateSession) -> SessionPresentationDocument? {
+        SessionReportAssembler.effectivePresentation(
+            for: session,
+            moderator: activeModerator(for: session)
+        )
+    }
+
+    func openReportStudio(initialTab: ReportSectionTab = .summary) {
+        activeReportTab = initialTab
+        withAnimation(.easeInOut(duration: 0.2)) {
+            activeCanvasViewMode = .report
+        }
+    }
+
+    func setCanvasViewMode(_ mode: StudioCanvasViewMode) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            activeCanvasViewMode = mode
+        }
+    }
+
+    func toggleReportStudio() {
+        guard let session = currentSession, effectivePresentation(for: session) != nil else { return }
+        setCanvasViewMode(activeCanvasViewMode == .report ? .conversation : .report)
+    }
+
+    func synthesizeReportForCurrentSession() {
+        guard let session = currentSession, !session.stage.isBusy else { return }
+        lastErrorBanner = nil
+        voiceEngine.stopAll()
+
+        let moderator = activeModerator(for: session)
+        let debaters = activeDebaters(for: session)
+        let orKey = KeychainHelper.read(account: "openrouter")
+
+        activeRunTask?.cancel()
+        activeRunSessionID = session.id
+        activeRunTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeRunSessionID == session.id {
+                    self.activeRunSessionID = nil
+                }
+            }
+            do {
+                let updated = try await self.orchestrator.synthesizeSessionPresentation(
+                    into: session,
+                    moderator: moderator,
+                    debaters: debaters,
+                    targetFolder: session.workspacePath,
+                    wasWrappedUpEarly: false,
+                    effort: .medium,
+                    enqueueAudio: true,
+                    openRouterKey: orKey
+                ) { [weak self] event in
+                    await self?.handleOrchestratorEvent(event)
+                }
+                self.updateSessionInPlace(updated)
+                self.activeThinkerIDs = []
+            } catch is CancellationError {
+                self.markSessionStopped(session.id)
+            } catch let err as ModelRunnerError {
+                if case .cancelled = err {
+                    self.markSessionStopped(session.id)
+                } else {
+                    self.recordError(err.localizedDescription, on: session.id)
+                }
+            } catch {
+                self.recordError(error.localizedDescription, on: session.id)
+            }
+        }
+    }
+
     func stopCurrentRun() {
         let stoppedID = activeRunSessionID ?? selectedSessionID
         activeRunTask?.cancel()
@@ -1036,6 +1122,13 @@ final class AppModel: ObservableObject {
         case .enqueueSpeech(let item):
             if preferences.autoSpeakResponses && !voiceEngine.isMuted {
                 voiceEngine.enqueue(item)
+            }
+        case .presentDocument:
+            if preferences.autoPresentReportOnCompletion ?? true {
+                activeReportTab = .summary
+                withAnimation(.easeInOut(duration: 0.24)) {
+                    activeCanvasViewMode = .report
+                }
             }
         }
     }
@@ -1125,10 +1218,22 @@ final class AppModel: ObservableObject {
         ))
     }
 
+    func replayPresentation(_ doc: SessionPresentationDocument) {
+        let author = persona(for: doc.authorPersonaID) ?? DefaultRoster.personas[0]
+        voiceEngine.isMuted = false
+        voiceEngine.speakImmediately(SpeechQueueItem(
+            id: doc.id,
+            persona: author,
+            spokenText: doc.spokenAnnouncement,
+            contextLabel: "Report · \(author.name)"
+        ))
+    }
+
     func playFullSessionAudio(_ session: DebateSession) {
         voiceEngine.stopAll()
         voiceEngine.isMuted = false
         var batch: [SpeechQueueItem] = []
+        var lastVerdictSpoken: String?
         for entry in session.entries {
             switch entry {
             case .turn(let t):
@@ -1140,6 +1245,7 @@ final class AppModel: ObservableObject {
                     contextLabel: "\(t.roundLabel) · \(speaker.name)"
                 ))
             case .verdict(let v):
+                lastVerdictSpoken = v.spokenVerdict
                 let mod = persona(for: v.moderatorID) ?? DefaultRoster.personas[0]
                 batch.append(SpeechQueueItem(
                     id: v.id,
@@ -1147,6 +1253,16 @@ final class AppModel: ObservableObject {
                     spokenText: v.spokenVerdict,
                     contextLabel: "Verdict · \(mod.name)"
                 ))
+            case .presentation(let doc):
+                if !doc.spokenAnnouncement.isEmpty && doc.spokenAnnouncement != lastVerdictSpoken {
+                    let author = persona(for: doc.authorPersonaID) ?? DefaultRoster.personas[0]
+                    batch.append(SpeechQueueItem(
+                        id: doc.id,
+                        persona: author,
+                        spokenText: doc.spokenAnnouncement,
+                        contextLabel: "Final Report · \(author.name)"
+                    ))
+                }
             default:
                 break
             }

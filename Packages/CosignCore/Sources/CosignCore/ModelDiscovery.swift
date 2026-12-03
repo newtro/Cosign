@@ -129,7 +129,7 @@ public actor ModelDiscoveryService {
             seen.insert(id)
 
             let group = inferAGYGroup(id: id, label: label)
-            let embedded = id.hasSuffix("-low") || id.hasSuffix("-medium") || id.hasSuffix("-high") || id.hasSuffix("-xhigh")
+            let embedded = LiveCLIRunner.agyModelDisallowsEffortFlag(id)
             results.append(DiscoveredModel(
                 id: id,
                 displayName: label,

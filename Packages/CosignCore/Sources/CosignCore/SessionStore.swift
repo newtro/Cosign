@@ -67,6 +67,7 @@ public struct AppPreferences: Codable, Sendable {
     public var recentWorkspacePaths: [String]?
     public var showVocalTagsInText: Bool
     public var activePresetID: UUID?
+    public var autoPresentReportOnCompletion: Bool?
 
     public init(
         autoSpeakResponses: Bool = true,
@@ -81,7 +82,8 @@ public struct AppPreferences: Codable, Sendable {
         defaultWorkspacePath: String? = WorkspaceResolver.defaultWorkspacePath(),
         recentWorkspacePaths: [String]? = nil,
         showVocalTagsInText: Bool = true,
-        activePresetID: UUID? = DefaultRoster.coreCouncilPresetID
+        activePresetID: UUID? = DefaultRoster.coreCouncilPresetID,
+        autoPresentReportOnCompletion: Bool? = true
     ) {
         self.autoSpeakResponses = autoSpeakResponses
         self.playbackSpeed = playbackSpeed
@@ -96,6 +98,7 @@ public struct AppPreferences: Codable, Sendable {
         self.recentWorkspacePaths = recentWorkspacePaths
         self.showVocalTagsInText = showVocalTagsInText
         self.activePresetID = activePresetID
+        self.autoPresentReportOnCompletion = autoPresentReportOnCompletion
     }
 }
 

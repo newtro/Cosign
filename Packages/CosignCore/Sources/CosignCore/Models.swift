@@ -712,6 +712,9 @@ public struct CosignVerdict: Identifiable, Codable, Hashable, Sendable {
     public var executionAssignments: [ExecutionAssignment]?
     public var wasExecuted: Bool?
     public var buildReport: BuildReport?
+    public var summaryMarkdown: String?
+    public var fullDocumentMarkdown: String?
+    public var highlightMetrics: [String]?
     public var createdAt: Date
 
     public init(
@@ -731,6 +734,9 @@ public struct CosignVerdict: Identifiable, Codable, Hashable, Sendable {
         executionAssignments: [ExecutionAssignment]? = nil,
         wasExecuted: Bool? = false,
         buildReport: BuildReport? = nil,
+        summaryMarkdown: String? = nil,
+        fullDocumentMarkdown: String? = nil,
+        highlightMetrics: [String]? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -749,6 +755,9 @@ public struct CosignVerdict: Identifiable, Codable, Hashable, Sendable {
         self.executionAssignments = executionAssignments
         self.wasExecuted = wasExecuted
         self.buildReport = buildReport
+        self.summaryMarkdown = (summaryMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true) ? nil : summaryMarkdown
+        self.fullDocumentMarkdown = (fullDocumentMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true) ? nil : fullDocumentMarkdown
+        self.highlightMetrics = (highlightMetrics?.isEmpty == true) ? nil : highlightMetrics
         self.createdAt = createdAt
     }
 
@@ -1347,6 +1356,145 @@ public struct MidSessionSummon: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - In-App Presented Session Summary & Full Deliverable Document
+
+public enum DeliverableFileKind: String, Codable, CaseIterable, Sendable {
+    case markdown
+    case csv
+    case tsv
+    case json
+    case pdf
+    case richDocument
+    case codeOrText
+
+    public var label: String {
+        switch self {
+        case .markdown: return "Markdown Doc"
+        case .csv: return "CSV Table"
+        case .tsv: return "TSV Table"
+        case .json: return "JSON Data"
+        case .pdf: return "PDF Document"
+        case .richDocument: return "Rich Document"
+        case .codeOrText: return "Source / Text"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .markdown: return "doc.richtext.fill"
+        case .csv, .tsv: return "tablecells.fill"
+        case .json: return "curlybraces.square.fill"
+        case .pdf: return "doc.viewfinder.fill"
+        case .richDocument: return "doc.text.fill"
+        case .codeOrText: return "chevron.left.forwardslash.chevron.right"
+        }
+    }
+}
+
+public enum DeliverableCategory: String, Codable, CaseIterable, Sendable {
+    case reportOrDoc
+    case dataTable
+    case sourceOrConfig
+
+    public var sectionTitle: String {
+        switch self {
+        case .reportOrDoc: return "Reports & Documents"
+        case .dataTable: return "Tables & Structured Data"
+        case .sourceOrConfig: return "Code & Tests Modified"
+        }
+    }
+}
+
+public struct WorkspaceDeliverableItem: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var title: String
+    public var filePath: String
+    public var kind: DeliverableFileKind
+    public var category: DeliverableCategory
+    public var description: String
+    public var fileSizeBytes: Int64?
+    public var modifiedAt: Date?
+
+    public var fileName: String {
+        URL(fileURLWithPath: filePath).lastPathComponent
+    }
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        filePath: String,
+        kind: DeliverableFileKind,
+        category: DeliverableCategory,
+        description: String = "",
+        fileSizeBytes: Int64? = nil,
+        modifiedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.filePath = filePath
+        self.kind = kind
+        self.category = category
+        self.description = description
+        self.fileSizeBytes = fileSizeBytes
+        self.modifiedAt = modifiedAt
+    }
+}
+
+public struct SessionPresentationDocument: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var authorPersonaID: UUID
+    public var authorName: String
+    public var authorTitle: String
+    public var authorAccentHex: String
+    public var sessionMode: CouncilMode
+    public var title: String
+    /// Concise spoken announcement read aloud by Breeze TTS when presenting the finished document.
+    public var spokenAnnouncement: String
+    /// Richly formatted Markdown Executive Summary (overview, key findings, summary tables, next steps).
+    public var summaryMarkdown: String
+    /// Full, comprehensive Markdown document of everything investigated, debated, built, verified, and delivered.
+    public var fullDocumentMarkdown: String
+    /// Discovered workspace deliverable documents/tables/files viewable natively right inside Cosign.
+    public var deliverables: [WorkspaceDeliverableItem]
+    /// Crisp metric chips shown at the top of the presented document.
+    public var highlightMetrics: [String]
+    /// True when authored by the Chair/Coordinator LLM; false when assembled automatically from session history & files.
+    public var isAISynthesized: Bool
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        authorPersonaID: UUID,
+        authorName: String,
+        authorTitle: String,
+        authorAccentHex: String = "#F59E0B",
+        sessionMode: CouncilMode,
+        title: String,
+        spokenAnnouncement: String,
+        summaryMarkdown: String,
+        fullDocumentMarkdown: String,
+        deliverables: [WorkspaceDeliverableItem] = [],
+        highlightMetrics: [String] = [],
+        isAISynthesized: Bool = true,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.authorPersonaID = authorPersonaID
+        self.authorName = authorName
+        self.authorTitle = authorTitle
+        self.authorAccentHex = authorAccentHex
+        self.sessionMode = sessionMode
+        self.title = title
+        self.spokenAnnouncement = spokenAnnouncement
+        self.summaryMarkdown = summaryMarkdown
+        self.fullDocumentMarkdown = fullDocumentMarkdown
+        self.deliverables = deliverables
+        self.highlightMetrics = highlightMetrics
+        self.isAISynthesized = isAISynthesized
+        self.createdAt = createdAt
+    }
+}
+
 public enum TimelineEntry: Identifiable, Codable, Hashable, Sendable {
     case userPrompt(UserPromptMessage)
     case interview(InterviewExchange)
@@ -1355,6 +1503,7 @@ public enum TimelineEntry: Identifiable, Codable, Hashable, Sendable {
     case roundBanner(RoundBanner)
     case turn(DebateTurn)
     case verdict(CosignVerdict)
+    case presentation(SessionPresentationDocument)
     case systemNote(UUID, String)
 
     public var id: UUID {
@@ -1366,6 +1515,7 @@ public enum TimelineEntry: Identifiable, Codable, Hashable, Sendable {
         case .roundBanner(let b): return b.id
         case .turn(let t): return t.id
         case .verdict(let v): return v.id
+        case .presentation(let doc): return doc.id
         case .systemNote(let id, _): return id
         }
     }

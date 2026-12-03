@@ -67,6 +67,11 @@ struct CosignApp: App {
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
 
+                Button("Toggle Session Report & Files") {
+                    model.toggleReportStudio()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+
                 Button("Scroll to Bottom") {
                     NotificationCenter.default.post(name: .cosignScrollToBottom, object: nil)
                 }
@@ -112,8 +117,16 @@ struct CosignRootView: View {
                         VStack(spacing: 0) {
                             CouncilStageHeader(model: model, session: session)
 
-                            // Timeline Stream
-                            if session.entries.isEmpty && !session.stage.isBusy {
+                            // Full-Pane In-App Presented Report & Deliverable Reader OR Live Conversation Timeline
+                            if model.activeCanvasViewMode == .report,
+                               let presentedReport = model.effectivePresentation(for: session) {
+                                SessionFullReportWorkspaceView(
+                                    model: model,
+                                    session: session,
+                                    document: presentedReport
+                                )
+                                .id("report-studio-\(session.id.uuidString)")
+                            } else if session.entries.isEmpty && !session.stage.isBusy {
                                 ScrollView {
                                     EmptyCouncilWelcomeView(model: model, session: session) { starter in
                                         draftPrompt = starter
@@ -127,7 +140,7 @@ struct CosignRootView: View {
                                         ScrollView {
                                             LazyVStack(alignment: .leading, spacing: 14) {
                                                 ForEach(session.entries) { entry in
-                                                    timelineEntryView(entry)
+                                                    timelineEntryView(entry, in: session)
                                                         .id(entry.id)
                                                 }
 
@@ -139,9 +152,25 @@ struct CosignRootView: View {
                                                 if session.stage.isBusy {
                                                     LiveThinkingPulseRow(model: model, session: session)
                                                         .id("live-pulse-anchor")
-                                                } else if session.stage == .completed && !session.entries.isEmpty {
-                                                    SessionCompletedFinaleCard(model: model, session: session)
-                                                        .id("session-complete-anchor")
+                                                } else if !session.entries.isEmpty {
+                                                    let hasSavedPresentation = session.entries.contains {
+                                                        if case .presentation = $0 { return true }
+                                                        return false
+                                                    }
+                                                    if !hasSavedPresentation,
+                                                       let legacyReport = model.effectivePresentation(for: session) {
+                                                        SessionPresentationCardView(
+                                                            model: model,
+                                                            session: session,
+                                                            document: legacyReport
+                                                        )
+                                                        .id("legacy-presentation-\(session.id.uuidString)")
+                                                    }
+
+                                                    if session.stage == .completed {
+                                                        SessionCompletedFinaleCard(model: model, session: session)
+                                                            .id("session-complete-anchor")
+                                                    }
                                                 }
 
                                                 // Lightweight AppKit NSScrollView observer (zero PreferenceKey / zero AttributeGraph cycle!)
@@ -157,12 +186,14 @@ struct CosignRootView: View {
                                         .onChange(of: session.entries.count) { _, _ in
                                             guard isScrolledNearBottom else { return }
                                             if let lastEntry = session.entries.last {
-                                                let isVerdict: Bool = {
-                                                    if case .verdict = lastEntry { return true }
-                                                    return false
+                                                let shouldAnchorTop: Bool = {
+                                                    switch lastEntry {
+                                                    case .verdict, .presentation: return true
+                                                    default: return false
+                                                    }
                                                 }()
                                                 withAnimation(.easeOut(duration: 0.26)) {
-                                                    if isVerdict {
+                                                    if shouldAnchorTop {
                                                         proxy.scrollTo(lastEntry.id, anchor: .top)
                                                     } else {
                                                         proxy.scrollTo("timeline-bottom-sentinel", anchor: .bottom)
@@ -178,11 +209,14 @@ struct CosignRootView: View {
                                         }
                                         .onChange(of: session.stage) { _, newStage in
                                             if newStage == .completed && isScrolledNearBottom {
-                                                let lastIsVerdict: Bool = {
-                                                    if let last = session.entries.last, case .verdict = last { return true }
-                                                    return false
+                                                let lastIsTopAnchored: Bool = {
+                                                    guard let last = session.entries.last else { return false }
+                                                    switch last {
+                                                    case .verdict, .presentation: return true
+                                                    default: return false
+                                                    }
                                                 }()
-                                                if !lastIsVerdict {
+                                                if !lastIsTopAnchored {
                                                     withAnimation(.easeOut(duration: 0.3)) {
                                                         proxy.scrollTo("timeline-bottom-sentinel", anchor: .bottom)
                                                     }
@@ -278,7 +312,7 @@ struct CosignRootView: View {
     }
 
     @ViewBuilder
-    private func timelineEntryView(_ entry: TimelineEntry) -> some View {
+    private func timelineEntryView(_ entry: TimelineEntry, in session: DebateSession) -> some View {
         switch entry {
         case .userPrompt(let msg):
             UserPromptCardView(model: model, message: msg)
@@ -294,7 +328,13 @@ struct CosignRootView: View {
             DebateTurnCardView(model: model, turn: turn)
         case .verdict(let verdict):
             CosignVerdictCardView(model: model, verdict: verdict)
-        case .systemNote(_, let note):
+        case .presentation(let doc):
+            SessionPresentationCardView(model: model, session: session, document: doc)
+        case .systemNote(let noteID, let note):
+            let isLatestSystemNote = session.entries.last(where: {
+                if case .systemNote = $0 { return true }
+                return false
+            })?.id == noteID
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(StudioTheme.crimson)
@@ -303,7 +343,8 @@ struct CosignRootView: View {
                     .foregroundStyle(StudioTheme.inkSecondary)
                     .textSelection(.enabled)
                 Spacer(minLength: 8)
-                if let current = model.currentSession,
+                if isLatestSystemNote,
+                   let current = model.currentSession,
                    (current.stage == .error || current.stage == .cancelled) {
                     Button {
                         model.resumeCurrentSession()
@@ -410,244 +451,46 @@ private struct SessionCompletedFinaleCard: View {
     @ObservedObject var model: AppModel
     let session: DebateSession
 
-    @State private var copiedRunCmd = false
-
-    private var latestVerdict: CosignVerdict? {
-        for entry in session.entries.reversed() {
-            if case .verdict(let v) = entry { return v }
-        }
-        return nil
-    }
-
-    private var lastEntryIsVerdict: Bool {
-        if let last = session.entries.last, case .verdict = last { return true }
-        return false
-    }
-
     var body: some View {
         let voiceActive = model.voiceEngine.isPlaying || !model.voiceEngine.queuedItems.isEmpty
         let remainingAudioCount = model.voiceEngine.queuedItems.count + (model.voiceEngine.isPlaying ? 1 : 0)
 
-        if let verdict = latestVerdict, let report = verdict.buildReport, !lastEntryIsVerdict {
-            // Full Build & QA Finale Card right at the bottom of the timeline!
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(StudioTheme.emerald.opacity(0.22))
-                            .frame(width: 34, height: 34)
-                        Image(systemName: report.verificationPassed ? "checkmark.seal.fill" : "wrench.and.screwdriver.fill")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(StudioTheme.emerald)
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(StudioTheme.emerald)
+
+            Text(voiceActive
+                 ? "All AI steps finished · Voicing remaining \(remainingAudioCount) turn\(remainingAudioCount == 1 ? "" : "s") aloud"
+                 : "Session Finished · Summary & Full Report presented above — ask a follow-up below anytime")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(StudioTheme.emerald)
+
+            Spacer()
+
+            if model.effectivePresentation(for: session) != nil {
+                Button {
+                    model.openReportStudio(initialTab: .summary)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.richtext.fill")
+                            .font(.system(size: 10))
+                        Text("Open Full Reader")
                     }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(report.verificationPassed
-                             ? "BUILD FINISHED & QA VERIFIED BY \(report.verifierName.uppercased())"
-                             : "BUILD FINISHED · SEE QA NOTES")
-                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                            .tracking(0.9)
-                            .foregroundStyle(StudioTheme.emerald)
-
-                        Text(voiceActive
-                             ? "All AI workstreams complete · Still voicing \(remainingAudioCount) turn\(remainingAudioCount == 1 ? "" : "s") aloud"
-                             : "All AI workstreams, tests, and voice playback are 100% done")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(voiceActive ? StudioTheme.brassBright : StudioTheme.inkSecondary)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        model.openFolderInFinder(report.buildFolder)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "folder.fill")
-                                .font(.system(size: 10.5))
-                            Text("Open in Finder")
-                        }
-                    }
-                    .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.emerald, active: true))
-
-                    Button {
-                        model.openHandoffSheet(for: verdict)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "terminal.fill")
-                                .font(.system(size: 10.5))
-                            Text("Handoff Prompt")
-                        }
-                    }
-                    .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.sky, active: true))
                 }
-
-                if let reviewerName = report.completenessReviewerName {
-                    let pct = report.completenessPercent ?? 100
-                    let passes = report.completenessIterations ?? 1
-                    HStack(spacing: 7) {
-                        Image(systemName: pct >= 100 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundStyle(pct >= 100 ? StudioTheme.emerald : StudioTheme.brassBright)
-                        Text("\(pct)% COMPLETENESS AUDITED & SIGNED OFF BY \(reviewerName.uppercased()) (\(passes) PASS\(passes == 1 ? "" : "ES"))")
-                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                            .tracking(0.7)
-                            .foregroundStyle(pct >= 100 ? StudioTheme.emerald : StudioTheme.brassBright)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
-                    .background(Capsule().fill((pct >= 100 ? StudioTheme.emerald : StudioTheme.brassBright).opacity(0.13)))
-                }
-
-                if let blockers = report.acceptedBlockers, !blockers.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("VERIFIED EXTERNAL BLOCKERS")
-                            .font(.system(size: 9.5, weight: .heavy, design: .rounded))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.brassBright)
-                        ForEach(blockers, id: \.self) { blocker in
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: "info.circle.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(StudioTheme.brassBright)
-                                    .padding(.top, 2.5)
-                                Text(blocker)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(StudioTheme.inkSecondary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(StudioTheme.brass.opacity(0.08)))
-                }
-
-                if !report.verificationSummary.isEmpty {
-                    Text(report.verificationSummary)
-                        .font(.system(size: 13.5))
-                        .lineSpacing(3.5)
-                        .foregroundStyle(StudioTheme.inkPrimary)
-                        .textSelection(.enabled)
-                }
-
-                if !report.filesSummary.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("KEY FILES TOUCHED (\(URL(fileURLWithPath: report.buildFolder).lastPathComponent))")
-                            .font(.system(size: 9.5, weight: .heavy, design: .rounded))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.brassBright)
-
-                        ForEach(report.filesSummary.prefix(8), id: \.self) { fileLine in
-                            HStack(alignment: .top, spacing: 7) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(StudioTheme.emerald)
-                                    .padding(.top, 3)
-                                Text(fileLine)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(StudioTheme.inkSecondary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.035)))
-                }
-
-                if !report.howToRun.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("HOW TO RUN / TEST")
-                                .font(.system(size: 9.5, weight: .heavy, design: .rounded))
-                                .tracking(0.8)
-                                .foregroundStyle(StudioTheme.brassBright)
-                            Spacer()
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(report.howToRun, forType: .string)
-                                copiedRunCmd = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                    copiedRunCmd = false
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: copiedRunCmd ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 10))
-                                    Text(copiedRunCmd ? "Copied" : "Copy Commands")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                .foregroundStyle(StudioTheme.emerald)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Text(report.howToRun)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(StudioTheme.inkPrimary)
-                            .textSelection(.enabled)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.32)))
-                }
+                .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.brassBright, active: true))
             }
-            .padding(18)
-            .studioCard(
-                cornerRadius: 18,
-                fill: Color(hex: "#101A19"),
-                glowColor: StudioTheme.emerald,
-                glowIntensity: 0.28
-            )
-        } else {
-            // Compact Clear Completion Strip for Debate Mode / Follow-ups
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(StudioTheme.emerald)
-
-                Text(voiceActive
-                     ? "Council finished deliberating · Still speaking (\(remainingAudioCount) turn\(remainingAudioCount == 1 ? "" : "s") queued)"
-                     : "Session Finished · All agents done — ask a follow-up below anytime")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(StudioTheme.emerald)
-
-                Spacer()
-
-                if let verdict = latestVerdict, !lastEntryIsVerdict {
-                    Button {
-                        model.openBuildLaunchSheet(for: verdict)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "hammer.fill")
-                                .font(.system(size: 10))
-                            Text("Build This Plan…")
-                        }
-                    }
-                    .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.brassBright, active: true))
-
-                    Button {
-                        model.openHandoffSheet(for: verdict)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "terminal.fill")
-                                .font(.system(size: 10))
-                            Text("Handoff Prompt")
-                        }
-                    }
-                    .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.emerald, active: true))
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(StudioTheme.emerald.opacity(0.09))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(StudioTheme.emerald.opacity(0.34), lineWidth: 1)
-                    )
-            )
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(StudioTheme.emerald.opacity(0.09))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(StudioTheme.emerald.opacity(0.34), lineWidth: 1)
+                )
+        )
     }
 }
 

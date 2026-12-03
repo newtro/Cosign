@@ -1583,17 +1583,7 @@ struct CosignVerdictCardView: View {
 
                 if showFullBrief {
                     VStack(alignment: .leading, spacing: 12) {
-                        Group {
-                            if let md = try? AttributedString(markdown: verdict.recommendation, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-                                Text(md)
-                            } else {
-                                Text(verdict.recommendation)
-                            }
-                        }
-                        .font(.system(size: 13.5))
-                        .lineSpacing(4.5)
-                        .foregroundStyle(StudioTheme.inkPrimary.opacity(0.93))
-                        .textSelection(.enabled)
+                        StudioMarkdownDocumentView(markdown: verdict.recommendation)
 
                         if !verdict.keyTradeoffs.isEmpty {
                             Divider().overlay(Color.white.opacity(0.07))
@@ -1698,6 +1688,20 @@ struct CosignVerdictCardView: View {
 
     @ViewBuilder
     private func verdictActionButtons(isSpeakingNow: Bool) -> some View {
+        if let current = model.currentSession, model.effectivePresentation(for: current) != nil {
+            Button {
+                model.openReportStudio(initialTab: .summary)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.richtext.fill")
+                        .font(.system(size: 10.5))
+                    Text("View Report")
+                }
+            }
+            .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.sky, active: true))
+            .help("Open the full formatted Executive Summary, Complete Report & Deliverable Files right in the app")
+        }
+
         if verdict.wasExecuted == true {
             Button {
                 model.openBuildLaunchSheet(for: verdict)

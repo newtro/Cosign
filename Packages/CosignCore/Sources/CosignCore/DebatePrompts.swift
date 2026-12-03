@@ -12,7 +12,9 @@ public enum JSONExtractor {
         "completeness_percent", "is_complete", "missing_items",
         "accepted_blockers", "unresolvable_reasons", "wave",
         "needs_extra_round", "spoken_summary", "team_rationale",
-        "selected_personas", "created_personas", "summon_persona"
+        "selected_personas", "created_personas", "summon_persona",
+        "stop_and_wrap_up", "report_title", "spoken_announcement",
+        "highlight_metrics", "summary_markdown", "full_document_markdown"
     ]
 
     /// Extracts the outermost JSON object `{ ... }` from an LLM response even if wrapped in markdown fences,
@@ -297,10 +299,11 @@ public enum SpokenTextSanitizer {
             || trimmed.contains("\"spoken_take\"")
             || trimmed.contains("\"spoken_verdict\"")
             || trimmed.contains("\"spoken_intro\"")
+            || trimmed.contains("\"spoken_announcement\"")
 
         if looksLikeJSON {
             if let parsed = JSONExtractor.parseObject(trimmed) {
-                for key in ["spoken_take", "spoken_verdict", "spoken_intro", "headline", "recommendation"] {
+                for key in ["spoken_take", "spoken_verdict", "spoken_announcement", "spoken_intro", "headline", "report_title", "recommendation"] {
                     if let val = (parsed[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !val.isEmpty,
                        !val.hasPrefix("{") {
@@ -311,8 +314,8 @@ public enum SpokenTextSanitizer {
 
             // Regex emergency extraction if string was mid-stream or truncated before closing quote
             let patterns = [
-                #""spoken_(?:take|verdict|intro)"\s*:\s*"((?:\\.|[^"\\])*)"#,
-                #""headline"\s*:\s*"((?:\\.|[^"\\])*)"#
+                #""spoken_(?:take|verdict|intro|announcement)"\s*:\s*"((?:\\.|[^"\\])*)"#,
+                #""(?:headline|report_title)"\s*:\s*"((?:\\.|[^"\\])*)"#
             ]
             let ns = trimmed as NSString
             for pat in patterns {
@@ -813,9 +816,19 @@ public enum DebatePrompts {
 
         \(specialistRoutingBlock([moderator] + debaters))
 
-        YOUR TASK — CO-SIGNED VERDICT & COORDINATED EXECUTION PLAN:
+        YOUR TASK — CO-SIGNED VERDICT, IN-APP PRESENTED REPORT & COORDINATED EXECUTION PLAN:
         1. Deliver a decisive, concrete `recommendation` combining the points confirmed during the debate, plus `action_steps`, `key_tradeoffs`, `cosigned_by`, and any remaining `dissents`.
-        2. COORDINATING PARALLEL EXECUTION WAVES:
+        2. PRODUCE BOTH A FORMATTED SUMMARY AND FULL COUNCIL DOCUMENT FOR IN-APP PRESENTATION:
+           - The user reads your report directly inside the Cosign app (do NOT tell the user to go open external files in Word, Excel, or a PDF viewer—present the actual findings, tables, numbers, and decisions right here in Markdown!).
+           - `highlight_metrics`: 3 to 5 short factual summary badges (e.g. `"3 Rounds Deliberated"`, `"Unanimous Co-Sign"`, `"5 Priority Actions"`).
+           - `summary_markdown`: A cleanly formatted Markdown **Executive Summary** using `##` section headings, crisp bullet takeaways, and a Markdown table (`| ... | ... |`) summarizing the top findings, options compared, or prioritized actions.
+           - `full_document_markdown`: The **Full Version of Everything Deliberated & Decided** in rich Markdown (`##` and `###` headings, Markdown tables, numbered plans, and callouts `> ...`), covering:
+             * Problem Statement, User Goals & Clarified Constraints
+             * Complete Findings & Evidence Reviewed (including any code, repository, or research facts verified by panelists)
+             * Council Deliberation & Options Evaluated (how each specialist's position evolved, challenges raised, concessions made, and why the final answer was chosen)
+             * Complete Step-by-Step Action Plan
+             * Trade-offs, Risks & Minority Caveats
+        3. COORDINATING PARALLEL EXECUTION WAVES:
            - Set `should_auto_execute` to `true` ONLY IF the user explicitly asked the council to make file edits, write code/docs, or apply changes in this prompt (keep `false` if the user was asking a question, brainstorming, or asking for advice/design).
            - Whenever concrete repo/file tasks make sense (either for `should_auto_execute: true` OR in case the user clicks "Build This Plan"), divide them into **1 to 6 scoped `execution_assignments`** organized into **Parallel Waves (`"wave": 1`, `"wave": 2`, ...)**:
              * Give independent tasks with non-overlapping `target_scope` paths the **SAME `"wave"` number** (e.g. `"wave": 1`) so multiple council personas execute simultaneously in parallel (and each persona can spawn its own sub-agents)!
@@ -828,6 +841,9 @@ public enum DebatePrompts {
           "headline": "Clear 5-10 word literal verdict headline",
           "spoken_verdict": "3-5 authoritative, warm, literal spoken sentences delivering the verdict aloud.",
           "recommendation": "Clear literal recommendation (1-3 concise paragraphs).",
+          "highlight_metrics": ["Metric or highlight 1", "Metric or highlight 2", "Metric or highlight 3"],
+          "summary_markdown": "## Executive Summary\\n\\nConcise formatted summary with bullet points and a Markdown summary table of key findings and decisions.",
+          "full_document_markdown": "## Context & Objectives\\n...\\n\\n## Complete Findings & Evidence\\n...\\n\\n## Council Deliberation & Trade-Offs Evaluated\\n...\\n\\n## Complete Action Plan\\n...",
           "action_steps": ["Concrete step 1", "Concrete step 2", "Concrete step 3"],
           "key_tradeoffs": ["Trade-off 1", "Trade-off 2"],
           "cosigned_by": ["Debater Name 1", "Debater Name 2"],
@@ -1330,6 +1346,56 @@ public enum DebatePrompts {
               "target_scope": "Specific non-overlapping files or folders"
             }
           ]
+        }
+        """
+    }
+
+    // MARK: - Final In-App Executive Summary & Full Document Presentation
+
+    public static func finalPresentationSystemPrompt(
+        moderator: Persona,
+        debaters: [Persona],
+        mode: CouncilMode,
+        workspacePath: String?,
+        wasWrappedUpEarly: Bool = false
+    ) -> String {
+        let roster = ([moderator] + debaters).map { "\($0.name) (\($0.title))" }.joined(separator: ", ")
+        let wrapNote = wasWrappedUpEarly
+            ? "- NOTE: The user asked to stop and wrap up at the current milestone. Present everything completed and verified so far clearly, and note any unstarted items in a dedicated Remaining Items section."
+            : "- Present the complete finished work, verified findings, test/audit results, and usage steps."
+
+        return """
+        You are \(moderator.name), \(moderator.title), preparing the **FINAL IN-APP PRESENTATION DOCUMENT** for the user at the conclusion of this \(mode.displayName) session across (\(roster)) in `\(workspacePath ?? ".")`.
+        Personality: \(moderator.personality)
+        Style: \(moderator.debateStyle)
+
+        CRITICAL PURPOSE — SELF-CONTAINED IN-APP REPORT (NO EXTERNAL VIEWER REQUIRED):
+        - The user wants to read **both** a cleanly formatted **Executive Summary** (`summary_markdown`) AND **the Full Version of Everything Done & Discovered** (`full_document_markdown`) directly inside the Cosign app!
+        - Do NOT merely list filenames and tell the user to open external Markdown, Word, CSV/Excel, or PDF files—bring the actual findings, priorities, numbers, decisions, architecture details, and Markdown tables (`| Column | Column |`) directly into your report so the user has the entire answer right on screen!
+        \(wrapNote)
+        - Respond directly from the session transcript and the on-disk deliverable excerpts provided in the user prompt—do NOT run shell commands or edit files.
+
+        REQUIRED STRUCTURE:
+        1. `report_title`: Clear 4-10 word literal title for the final presented document.
+        2. `spoken_announcement`: 3-5 warm, clear, literal spoken sentences presenting the headline findings and final outcome aloud to the user.
+        3. `highlight_metrics`: 3 to 6 short factual metric chips (e.g. `"175 Work Items Reviewed"`, `"24 Priorities Updated"`, `"4,945 Tests Passing"`, `"100% Completeness"`).
+        4. `summary_markdown`: Richly formatted Markdown **Executive Summary** (`##` headings, callout `> **Bottom Line:** ...`, bullet highlights, a clean Markdown table of top findings/priorities/components, verification status, and next steps / how to run).
+        5. `full_document_markdown`: Thorough, comprehensive Markdown **Full Report — Everything Done** (`##` and `###` headings, Markdown tables, checklists, and code blocks where helpful), covering:
+           - **Objectives, Scope & Constraints**
+           - **Complete Findings, Priorities & Technical Decisions** (include concrete numbers, IDs, priorities, and structured Markdown tables from the session and deliverable excerpts)
+           - **Everything Built, Audited & Changed by Workstream** (what each specialist accomplished, files created/modified, and key implementation details)
+           - **Verification, Testing & Completeness Audit Results** (exact test suites, audits run, pass counts, and any accepted blockers or remaining items)
+           - **How to Run, Verify & Recommended Next Steps**
+
+        \(expressiveVoiceGuidance)
+
+        Return ONLY valid JSON:
+        {
+          "report_title": "Clear 4-10 word literal document title",
+          "spoken_announcement": "3-5 clear, literal spoken sentences presenting the key findings and final outcome aloud.",
+          "highlight_metrics": ["Metric 1", "Metric 2", "Metric 3", "Metric 4"],
+          "summary_markdown": "## Executive Summary\\n\\n> **Bottom Line:** ...\\n\\n### Key Findings & Outcomes\\n...",
+          "full_document_markdown": "## Objectives & Scope\\n...\\n\\n## Complete Findings & Decisions\\n...\\n\\n## Work Completed Across Specialists\\n...\\n\\n## Verification & Completeness Results\\n...\\n\\n## Next Steps & Usage\\n..."
         }
         """
     }

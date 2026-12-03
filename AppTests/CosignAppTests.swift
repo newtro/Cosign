@@ -272,6 +272,185 @@ final class CosignAppTests: XCTestCase {
         )
     }
 
+    func testPresentedDocumentReaderAndNativeDeliverableViews() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cosign-docreader-\(UUID().uuidString)")
+        let deliverablesDir = tempDir.appendingPathComponent("AuditDeliverables")
+        try FileManager.default.createDirectory(at: deliverablesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mdFile = deliverablesDir.appendingPathComponent("SCV2-Security-Audit-Report.md")
+        let csvFile = deliverablesDir.appendingPathComponent("prioritized-work-items.csv")
+        try """
+        # SCV2 Consolidated Security Audit
+
+        ## Executive Overview
+        Reviewed 175 backlog items across 156 controllers and verified 2,025 endpoints.
+
+        | Priority | Count | Recommended Disposition |
+        | :--- | :---: | :--- |
+        | **P1 Critical** | 12 | Remediate in current release cycle |
+        | **P2 High** | 29 | Schedule for next sprint |
+        | **P3 Medium** | 64 | Bundle with module maintenance |
+        """.write(to: mdFile, atomically: true, encoding: .utf8)
+
+        try """
+        WorkItemID,Category,AssignedPriority,Controller,VerifiedSummary
+        11734,Multi-Tenant Auth,P1,CompanyExportController,"Missing companyId membership check on delegated export route"
+        12067,Supply Chain,P1,ReportingService,"Pinned transitive assembly version and verified advisory status"
+        11802,Session & Auth,P2,TokenRefreshController,"Enforce rotation on refresh token reuse detection"
+        11910,Audit Logging,P3,AdminAuditController,"Include actor tenant context in administrative export logs"
+        """.write(to: csvFile, atomically: true, encoding: .utf8)
+
+        let store = SessionStore(rootDirectory: tempDir)
+        let appModel = AppModel(store: store, testing: true)
+
+        let mdDeliverable = WorkspaceDeliverableItem(
+            title: "SCV2 Security Audit Report",
+            filePath: mdFile.path,
+            kind: .markdown,
+            category: .reportOrDoc,
+            description: "Consolidated executive and technical report",
+            fileSizeBytes: 512
+        )
+        let csvDeliverable = WorkspaceDeliverableItem(
+            title: "Prioritized Work Items",
+            filePath: csvFile.path,
+            kind: .csv,
+            category: .dataTable,
+            description: "175 deduplicated work items with assigned priority",
+            fileSizeBytes: 640
+        )
+
+        let presentation = SessionPresentationDocument(
+            authorPersonaID: DefaultRoster.atlasID,
+            authorName: "Atlas",
+            authorTitle: "The Tech Lead",
+            authorAccentHex: "#34D399",
+            sessionMode: .build,
+            title: "SCV2 Security Audit & Backlog Prioritization",
+            spokenAnnouncement: "The security audit is complete. Out of 175 work items reviewed across 2,025 endpoints, 24 priorities were updated and 4 new P1 findings were logged.",
+            summaryMarkdown: """
+            ## Executive Summary
+
+            > [!IMPORTANT] Audit Scope Only — Zero Production Code Modified
+            > Verified 175 Azure Boards security work items and 2,025 controller endpoints at commit `41bb8fd4b7`.
+
+            ### Priority Distribution & Immediate Actions
+
+            | Tier | Items | Key Focus Area | Target Window |
+            | :--- | :---: | :--- | :--- |
+            | **P1 Critical** | 12 | Cross-tenant authorization & reporting dependencies | Immediate |
+            | **P2 High** | 29 | Delegated portal routes & token rotation | Next Sprint |
+            | **P3 / P4** | 134 | Hardening, telemetry & defense-in-depth | Backlog |
+
+            - [x] Audited all 2,025 backend actions across 156 controllers (`0` unreviewed routes remaining)
+            - [x] Verified 18 closed security items (`7` Fixed, `11` Partially Fixed)
+            - [x] Logged machine-readable Azure Boards changelog (`24` priority updates, `4` new P1 items)
+            """,
+            fullDocumentMarkdown: """
+            ## Objectives & Pinned Baseline
+
+            Evaluated the SCV2 repository and Azure Boards security backlog to establish an evidence-backed remediation order without altering application source code.
+
+            ## Detailed Findings by Domain
+
+            | Finding ID | Work Item | Domain | Severity | Summary |
+            | :--- | :---: | :--- | :---: | :--- |
+            | `KIRA-BE-34` | `#11734` | Multi-Tenant Backend | **P1** | Delegated family-portal routes require explicit `coid` membership guard |
+            | `DEVON-ID-09` | `#12067` | Identity & Dependencies | **P1** | Wildcard reporting package resolved and verified against 2026 advisories |
+            | `SABLE-EX-04` | `NEW` | Cross-Domain Chain | **P1** | Token scope reuse combined with export endpoint amplifies tenant exposure |
+
+            ## Specialist Workstreams Completed
+
+            1. **Kira (Backend & Multi-Tenant):** Completed 2,025-row endpoint inventory and verified all 52 delegated access routes.
+            2. **Devon (Identity, Secrets & Cloud):** Audited 28 identity and secret-handling findings across production and dev release definitions.
+            3. **Sable (Adversarial Severity Review):** Challenged and ruled on 155 severity classifications and cross-domain exploit chains.
+            4. **Tariq & Warden (Backlog & Completeness):** Reconciled all 175 live work items and verified zero git modifications in SCV2.
+            """,
+            deliverables: [mdDeliverable, csvDeliverable],
+            highlightMetrics: [
+                "175 Work Items Prioritized",
+                "2,025 Endpoints Verified",
+                "24 Priorities Updated",
+                "14 Deliverable Files"
+            ],
+            isAISynthesized: true
+        )
+
+        var session = try XCTUnwrap(appModel.currentSession)
+        session.title = "SCV2 Security Audit and Backlog Prioritization"
+        session.mode = .build
+        session.stage = .completed
+        session.workspacePath = deliverablesDir.path
+        session.entries = [
+            .userPrompt(UserPromptMessage(text: "Evaluate the highest priority security items across our 80+ DevOps items and SCV2 repo.")),
+            .presentation(presentation)
+        ]
+        appModel.sessions[0] = session
+
+        XCTAssertNotNil(appModel.effectivePresentation(for: session))
+        XCTAssertEqual(appModel.activeCanvasViewMode, .conversation)
+
+        // 1. Render Timeline with inline SessionPresentationCardView
+        let timelineHosting = NSHostingView(rootView: CosignRootView(model: appModel).environment(\.colorScheme, .dark))
+        timelineHosting.frame = NSRect(x: 0, y: 0, width: 1320, height: 920)
+        timelineHosting.layoutSubtreeIfNeeded()
+
+        if let outDirPath = ProcessInfo.processInfo.environment["COSIGN_SNAPSHOT_DIR"], !outDirPath.isEmpty {
+            let outDir = URL(fileURLWithPath: outDirPath)
+            try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+            saveSnapshot(
+                CosignRootView(model: appModel).environment(\.colorScheme, .dark),
+                to: outDir.appendingPathComponent("ui_inline_presentation_card.png"),
+                size: NSSize(width: 1320, height: 960)
+            )
+        }
+
+        // 2. Switch to Full-Pane Report Reader (Formatted Summary)
+        appModel.openReportStudio(initialTab: .summary)
+        XCTAssertEqual(appModel.activeCanvasViewMode, .report)
+        XCTAssertEqual(appModel.activeReportTab, .summary)
+
+        if let outDirPath = ProcessInfo.processInfo.environment["COSIGN_SNAPSHOT_DIR"], !outDirPath.isEmpty {
+            let outDir = URL(fileURLWithPath: outDirPath)
+            saveSnapshot(
+                CosignRootView(model: appModel).environment(\.colorScheme, .dark),
+                to: outDir.appendingPathComponent("ui_report_studio_summary.png"),
+                size: NSSize(width: 1320, height: 900)
+            )
+        }
+
+        // 3. Switch to Full Version (Everything Done)
+        appModel.openReportStudio(initialTab: .fullReport)
+        XCTAssertEqual(appModel.activeReportTab, .fullReport)
+
+        if let outDirPath = ProcessInfo.processInfo.environment["COSIGN_SNAPSHOT_DIR"], !outDirPath.isEmpty {
+            let outDir = URL(fileURLWithPath: outDirPath)
+            saveSnapshot(
+                CosignRootView(model: appModel).environment(\.colorScheme, .dark),
+                to: outDir.appendingPathComponent("ui_report_studio_full.png"),
+                size: NSSize(width: 1320, height: 900)
+            )
+        }
+
+        // 4. Switch to Native In-App CSV Spreadsheet Deliverable (Zero Excel needed!)
+        appModel.openReportStudio(initialTab: .deliverable(csvDeliverable.id))
+        XCTAssertEqual(appModel.activeReportTab, .deliverable(csvDeliverable.id))
+
+        let csvHosting = NSHostingView(rootView: CosignRootView(model: appModel).environment(\.colorScheme, .dark))
+        csvHosting.frame = NSRect(x: 0, y: 0, width: 1320, height: 900)
+        csvHosting.layoutSubtreeIfNeeded()
+
+        if let outDirPath = ProcessInfo.processInfo.environment["COSIGN_SNAPSHOT_DIR"], !outDirPath.isEmpty {
+            let outDir = URL(fileURLWithPath: outDirPath)
+            saveSnapshot(
+                CosignRootView(model: appModel).environment(\.colorScheme, .dark),
+                to: outDir.appendingPathComponent("ui_report_studio_csv_table.png"),
+                size: NSSize(width: 1320, height: 900)
+            )
+        }
+    }
+
     private func saveSnapshot<V: View>(_ view: V, to url: URL, size: NSSize = NSSize(width: 1240, height: 860)) {
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: size)

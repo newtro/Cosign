@@ -1117,6 +1117,7 @@ final class CosignCoreTests: XCTestCase {
             DebatePrompts.completenessRemediationExecutionPrompt(executor: marcus, moderatorName: vera.name, reviewerName: warden.name, assignment: sampleAssignment, workspacePath: "/tmp"),
             DebatePrompts.chairLiveSteeringPrompt(moderator: vera, debaters: debaters, steeringTexts: ["Keep memory under 2 GB."], isNearEndOfDebate: false),
             DebatePrompts.buildLiveSteeringPrompt(moderator: vera, debaters: debaters, steeringTexts: ["Also generate JSON output."], remainingAssignments: [sampleAssignment], workspacePath: "/tmp"),
+            DebatePrompts.finalPresentationSystemPrompt(moderator: vera, debaters: debaters, mode: .build, workspacePath: "/tmp"),
         ]
 
         let requiredExamples = [
@@ -1920,5 +1921,388 @@ final class CosignCoreTests: XCTestCase {
 
         XCTAssertEqual(afterStop.stage, .completed)
         XCTAssertEqual(huddleCalls.withLock { $0 }, huddlesBeforeStop, "Sending a stop/wrap-up message after a completed build must NOT launch a new Build Huddle")
+        let trailingPresentations = afterStop.entries.compactMap { entry -> SessionPresentationDocument? in
+            if case .presentation(let doc) = entry { return doc }
+            return nil
+        }
+        XCTAssertFalse(trailingPresentations.isEmpty, "Post-verdict wrap-up must present a formatted Executive Summary & Full Document")
+    }
+
+    func testMarkdownBlockAndCSVTableParsersRenderRichDocumentsWithoutExternalApps() {
+        let md = """
+        # Security Audit Summary
+
+        > [!IMPORTANT] Zero Code Changes
+        > This pass audited 175 work items and updated 24 priorities without modifying production source code.
+
+        ## Priority Breakdown
+
+        | Work Item | Area | Assigned Priority | Status |
+        | :--- | :---: | :---: | ---: |
+        | `#11734` | Multi-Tenant Auth | **P1** | Updated |
+        | `#12067` | Reporting Dependency | **P1** | Verified \\| Pinned |
+
+        - [x] Verified 2,025 backend controller actions
+        - [ ] Complete client-side CSP rollout
+          - Nested follow-up note
+
+        1. Patch tenant membership check on delegated routes
+        2. Rotate legacy service key
+
+        ```sh
+        az boards work-item show --id 11734
+        ```
+
+        ---
+        """
+        let blocks = MarkdownBlockParser.parse(md)
+        let outline = MarkdownBlockParser.extractOutline(blocks)
+        XCTAssertEqual(outline.map(\.title), ["Security Audit Summary", "Priority Breakdown"])
+
+        let hasCallout = blocks.contains {
+            if case .callout(let kind, let title, _) = $0 {
+                return kind == .important && title == "Zero Code Changes"
+            }
+            return false
+        }
+        XCTAssertTrue(hasCallout)
+
+        let tableBlock = blocks.compactMap { block -> (headers: [String], aligns: [MarkdownColumnAlignment], rows: [[String]])? in
+            if case .table(let h, let a, let r) = block { return (h, a, r) }
+            return nil
+        }.first
+        XCTAssertEqual(tableBlock?.headers, ["Work Item", "Area", "Assigned Priority", "Status"])
+        XCTAssertEqual(tableBlock?.aligns, [.leading, .center, .center, .trailing])
+        XCTAssertEqual(tableBlock?.rows.count, 2)
+        XCTAssertEqual(tableBlock?.rows[1][3], "Verified | Pinned")
+
+        // RFC-4180 CSV with CRLF, quoted commas, escaped quotes, and multiline note
+        let csv = "Controller,Action,Risk,Verified Note\r\nBillingController,ExportInvoice,P1,\"Missing \"\"companyId\"\" check, allows cross-tenant read\nVerified at line 88\"\r\nHealthController,Ping,None,Public health endpoint\r\n"
+        let tabular = CSVTableParser.parse(csv)
+        XCTAssertEqual(tabular.headers, ["Controller", "Action", "Risk", "Verified Note"])
+        XCTAssertEqual(tabular.totalRowCount, 2)
+        XCTAssertTrue(tabular.rows[0][3].contains("Missing \"companyId\" check, allows cross-tenant read"))
+    }
+
+    func testEndOfDebateAndBuildAutoPresentFormattedSummaryFullReportAndSiblingDeliverables() async throws {
+        let baseTmp = FileManager.default.temporaryDirectory.appendingPathComponent("cosign-pres-\(UUID().uuidString)")
+        let primaryDir = baseTmp.appendingPathComponent("MathRepo")
+        let siblingAuditDir = FileManager.default.temporaryDirectory.appendingPathComponent("Users-Audit-\(UUID().uuidString)")
+        // Place sibling audit dir under /Users or temp? Note DeliverableScanner resolves any absolute path starting with `/` when referenced in filesSummary!
+        try FileManager.default.createDirectory(at: primaryDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: siblingAuditDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: baseTmp)
+            try? FileManager.default.removeItem(at: siblingAuditDir)
+        }
+
+        let reportMD = siblingAuditDir.appendingPathComponent("SCV2-Audit-Report.md")
+        let inventoryCSV = siblingAuditDir.appendingPathComponent("endpoint-inventory.csv")
+        try """
+        # SCV2 Security Audit Report
+
+        ## Executive Findings
+        Reviewed 175 Azure Boards items, updated 24 priorities, and audited 2,025 endpoints.
+        """.write(to: reportMD, atomically: true, encoding: .utf8)
+        try "Route,TenantCheck,Risk\n/api/company/export,Missing,P1\n/api/health,N/A,Low\n"
+            .write(to: inventoryCSV, atomically: true, encoding: .utf8)
+
+        let personas = DefaultRoster.personas
+        let atlas = personas.first { $0.id == DefaultRoster.atlasID }!
+        let forge = personas.first { $0.id == DefaultRoster.forgeID }!
+        let rook = personas.first { $0.id == DefaultRoster.rookID }!
+        let debaters = [forge, rook]
+
+        let presentedDocs = LockedBox<[SessionPresentationDocument]>([])
+        let sawDeliverableExcerptInPrompt = LockedBox<Bool>(false)
+
+        let runner = FakeModelRunner { req in
+            if req.systemPrompt.contains("BUILD MODE INTAKE") {
+                return ModelCallResponse(rawText: """
+                {"session_title": "SCV2 Security Audit", "needs_interview": false, "spoken_intro": "", "questions": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ARCHITECTURE & WORKSTREAM HUDDLE") {
+                return ModelCallResponse(rawText: """
+                {"stance": "building", "spoken_take": "Ready to audit endpoints and backlog.", "key_points": ["2,025 endpoints"]}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("BUILD BLUEPRINT") {
+                return ModelCallResponse(rawText: """
+                {
+                  "headline": "SCV2 Security Audit Blueprint",
+                  "spoken_verdict": "Forge runs the endpoint and backlog audit.",
+                  "recommendation": "Audit SCV2 and write full findings.",
+                  "action_steps": ["Audit endpoints", "Prioritize backlog"],
+                  "cosigned_by": ["Forge", "Rook"],
+                  "should_auto_execute": true,
+                  "execution_assignments": [
+                    {"assigned_to": "Forge", "wave": 1, "task_instruction": "Write audit report and CSV", "target_scope": "audit"}
+                  ]
+                }
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ASSIGNED TASK") {
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "executing",
+                  "spoken_take": "Saved SCV2-Audit-Report.md and endpoint-inventory.csv.",
+                  "files_summary": [
+                    "SCV2-Audit-Report.md — Executive and technical audit report",
+                    "\(inventoryCSV.path) — Complete endpoint inventory"
+                  ],
+                  "key_points": ["175 items reviewed"]
+                }
+                """, durationMs: 10)
+            } else if req.systemPrompt.contains("ADVERSARIAL QA") {
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "verifying",
+                  "verification_passed": true,
+                  "spoken_take": "Verified both audit deliverables on disk.",
+                  "issues_found": [],
+                  "files_summary": ["\(reportMD.path) — Verified report"],
+                  "key_points": ["Verified"]
+                }
+                """, durationMs: 10)
+            } else if req.systemPrompt.contains("FINAL IN-APP PRESENTATION DOCUMENT") {
+                if req.userPrompt.contains("Reviewed 175 Azure Boards items") {
+                    sawDeliverableExcerptInPrompt.withLock { $0 = true }
+                }
+                return ModelCallResponse(rawText: """
+                {
+                  "report_title": "SCV2 Security Audit — Final Findings & Priority Plan",
+                  "spoken_announcement": "The security audit is complete: 175 work items were reviewed and 24 priorities were updated.",
+                  "highlight_metrics": ["175 Items Reviewed", "24 Priorities Updated", "2,025 Endpoints Audited"],
+                  "summary_markdown": "## Executive Summary\\n\\n> **Bottom Line:** 175 work items reviewed and 24 critical priorities updated.\\n\\n| Priority | Count | Action |\\n| :--- | :---: | :--- |\\n| P1 | 8 | Address in current sprint |",
+                  "full_document_markdown": "## Objectives & Scope\\n Audited SCV2 repository and Azure Boards backlog.\\n\\n## Complete Findings\\n Detailed multi-tenant and identity findings across 156 controllers."
+                }
+                """, durationMs: 12)
+            }
+            return ModelCallResponse(rawText: "{}", durationMs: 5)
+        }
+
+        let orchestrator = DebateOrchestrator(runner: runner)
+        let buildSession = DebateSession(
+            moderatorID: atlas.id,
+            debaterIDs: debaters.map(\.id),
+            mode: .build,
+            hasExplicitBuildFolder: true,
+            completenessReviewEnabled: false,
+            workspacePath: primaryDir.path
+        )
+
+        let finished = try await orchestrator.submitUserMessage(
+            text: "Run SCV2 security audit.",
+            into: buildSession,
+            moderator: atlas,
+            debaters: debaters
+        ) { event in
+            if case .presentDocument(let doc) = event {
+                presentedDocs.withLock { $0.append(doc) }
+            }
+        }
+
+        XCTAssertEqual(finished.stage, .completed)
+        XCTAssertTrue(sawDeliverableExcerptInPrompt.withLock { $0 }, "Chair synthesis should receive on-disk report excerpts")
+        XCTAssertEqual(presentedDocs.withLock { $0.count }, 1)
+
+        guard case .presentation(let finalDoc) = finished.entries.last else {
+            XCTFail("Expected final timeline entry to be .presentation(SessionPresentationDocument)")
+            return
+        }
+        XCTAssertEqual(finalDoc.title, "SCV2 Security Audit — Final Findings & Priority Plan")
+        XCTAssertTrue(finalDoc.summaryMarkdown.contains("| Priority | Count | Action |"))
+        XCTAssertTrue(finalDoc.fullDocumentMarkdown.contains("## Complete Findings"))
+        XCTAssertEqual(finalDoc.deliverables.count, 2, "Should discover both SCV2-Audit-Report.md and endpoint-inventory.csv in sibling folder")
+
+        // Also verify retroactive assembly on a legacy/cancelled session that had NO saved `.presentation` entry!
+        var legacyCancelled = finished
+        legacyCancelled.stage = .cancelled
+        legacyCancelled.entries.removeAll {
+            if case .presentation = $0 { return true }
+            return false
+        }
+        let assembled = try XCTUnwrap(SessionReportAssembler.effectivePresentation(for: legacyCancelled, moderator: atlas))
+        XCTAssertFalse(assembled.isAISynthesized)
+        XCTAssertEqual(assembled.deliverables.count, 2)
+        XCTAssertTrue(assembled.summaryMarkdown.contains("175 Azure Boards items"))
+        XCTAssertTrue(assembled.fullDocumentMarkdown.contains("Complete Session Chronicle"))
+    }
+
+    func testAGYEffortFlagCompatibilityIncludesEmbeddedSuffixesAndOrchestratorSlugs() {
+        XCTAssertTrue(LiveCLIRunner.agyModelDisallowsEffortFlag("gemini-4-neon-xhigh"))
+        XCTAssertTrue(LiveCLIRunner.agyModelDisallowsEffortFlag("gemini-4-carbon-high"))
+        XCTAssertTrue(LiveCLIRunner.agyModelDisallowsEffortFlag("claude-opus-5-5-medium"))
+        XCTAssertTrue(LiveCLIRunner.agyModelDisallowsEffortFlag("gemini-pro-orchestrator"))
+        XCTAssertTrue(LiveCLIRunner.agyModelDisallowsEffortFlag("gemini-pro-orchestrator-neon"))
+        XCTAssertFalse(LiveCLIRunner.agyModelDisallowsEffortFlag("gemini-4-neon"))
+
+        XCTAssertTrue(LiveCLIRunner.isAGYEffortFlagConflict(
+            #"error: invalid model selection (--model "gemini-4-neon-xhigh" --effort "high"): --model gemini-4-neon-xhigh conflicts with --effort=high"#
+        ))
+        XCTAssertTrue(LiveCLIRunner.isAGYEffortFlagConflict(
+            #"error: invalid model selection (--model "gemini-pro-orchestrator" --effort "high"): --effort is not supported for model "gemini-pro-orchestrator""#
+        ))
+
+        let parsed = ModelDiscoveryService.parseAGYModelsOutput(
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+        )
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertTrue(parsed.allSatisfy(\.effortEmbeddedInID))
+    }
+
+    func testDirectPeerReplyAndLiveSteeringErrorsDegradeGracefullyWithoutCrashingSession() async throws {
+        let personas = DefaultRoster.personas
+        let vera = personas.first { $0.id == DefaultRoster.veraID }!
+        let marcus = personas.first { $0.id == DefaultRoster.marcusID }!
+        let sable = personas.first { $0.id == DefaultRoster.sableID }!
+        let orion = personas.first { $0.id == DefaultRoster.orionID }!
+        let debaters = [marcus, sable, orion]
+        let inbox = SteeringInbox()
+
+        let runner = FakeModelRunner { req in
+            // Simulate Orion failing on every call (like Tariq/Priya in the broken agy run)
+            if req.modelID == orion.modelID && req.provider == orion.provider {
+                throw ModelRunnerError.processFailed("agy simulated failure on Orion")
+            }
+            if req.systemPrompt.contains("INTAKE") {
+                return ModelCallResponse(rawText: """
+                {"session_title": "Resilience Test", "needs_interview": false, "spoken_intro": "", "questions": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("BLIND OPENING") {
+                return ModelCallResponse(rawText: """
+                {"stance": "opening", "spoken_take": "Opening take.", "key_points": ["Point 1"]}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("DIRECT LIVE STEERING") {
+                throw ModelRunnerError.processFailed("simulated transient steering failure")
+            } else if req.systemPrompt.contains("ROUND 2") {
+                // Queue a live steering note right after the first rebuttal turn AND ask failing Orion a direct question!
+                inbox.enqueue(UserPromptMessage(text: "Consider the timing angle too."))
+                return ModelCallResponse(rawText: """
+                {
+                  "stance": "challenging",
+                  "spoken_take": "Orion, can you verify the controls?",
+                  "target_persona": "Orion",
+                  "direct_question_for_peer": "Orion, can you verify MFA in 90 minutes?",
+                  "key_points": ["Challenge"]
+                }
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("CO-SIGNED VERDICT") {
+                return ModelCallResponse(rawText: """
+                {
+                  "headline": "Revise Before Launch",
+                  "spoken_verdict": "Council converged cleanly despite Orion failing.",
+                  "recommendation": "Revise scope.",
+                  "action_steps": ["Step 1"],
+                  "cosigned_by": ["Marcus", "Sable"]
+                }
+                """, durationMs: 5)
+            }
+            return ModelCallResponse(rawText: """
+            {"stance": "cosigning", "spoken_take": "Co-signing.", "key_points": []}
+            """, durationMs: 5)
+        }
+
+        let orchestrator = DebateOrchestrator(runner: runner)
+        let session = DebateSession(
+            moderatorID: vera.id,
+            debaterIDs: debaters.map(\.id),
+            maxRebuttalRounds: 1,
+            mode: .debate
+        )
+
+        let finished = try await orchestrator.submitUserMessage(
+            text: "Review the $2,950 security offer.",
+            into: session,
+            moderator: vera,
+            debaters: debaters,
+            allPersonas: personas,
+            steeringInbox: inbox
+        ) { _ in }
+
+        XCTAssertEqual(finished.stage, .completed, "Direct peer reply or steering failure must not abort the session")
+        let hasVerdict = finished.entries.contains {
+            if case .verdict = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(hasVerdict)
+    }
+
+    func testResumeInterruptedDebateContinuesFromInterruptedRoundWithoutRestartingRound1() async throws {
+        let personas = DefaultRoster.personas
+        let vera = personas.first { $0.id == DefaultRoster.veraID }!
+        let marcus = personas.first { $0.id == DefaultRoster.marcusID }!
+        let sable = personas.first { $0.id == DefaultRoster.sableID }!
+        let debaters = [marcus, sable]
+
+        let round1Calls = LockedBox<Int>(0)
+        let round2PersonasCalled = LockedBox<[String]>([])
+
+        let runner = FakeModelRunner { req in
+            if req.systemPrompt.contains("BLIND OPENING") {
+                round1Calls.withLock { $0 += 1 }
+                return ModelCallResponse(rawText: """
+                {"stance": "opening", "spoken_take": "Should not re-run Round 1!", "key_points": []}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("ROUND 2") {
+                let speaker = req.systemPrompt.contains("You are Marcus") ? "Marcus" : "Sable"
+                round2PersonasCalled.withLock { $0.append(speaker) }
+                return ModelCallResponse(rawText: """
+                {"stance": "cosigning", "spoken_take": "Completed remaining Round 2 turn.", "key_points": ["Aligned"]}
+                """, durationMs: 5)
+            } else if req.systemPrompt.contains("CO-SIGNED VERDICT") {
+                return ModelCallResponse(rawText: """
+                {
+                  "headline": "Resumed Cleanly",
+                  "spoken_verdict": "Picked up right where Round 2 left off.",
+                  "recommendation": "Ship it.",
+                  "action_steps": ["Done"],
+                  "cosigned_by": ["Marcus", "Sable"]
+                }
+                """, durationMs: 5)
+            }
+            return ModelCallResponse(rawText: "{}", durationMs: 5)
+        }
+
+        // In Round 2 (`rebuttalIdx == 1`), `rotate([marcus, sable], by: 1)` orders `[sable, marcus]`.
+        // Simulate Sable having already completed Round 2 before an error interrupted Marcus's turn!
+        let interrupted = DebateSession(
+            title: "Interrupted Mid-Round 2",
+            moderatorID: vera.id,
+            debaterIDs: debaters.map(\.id),
+            maxRebuttalRounds: 1,
+            mode: .debate,
+            stage: .error,
+            entries: [
+                .userPrompt(UserPromptMessage(text: "Review the architecture.")),
+                .roundBanner(RoundBanner(roundNumber: 1, title: "Round 1 · Blind Research & Opening Stances", subtitle: "Independent stances")),
+                .turn(DebateTurn(roundNumber: 1, roundLabel: "Round 1", personaID: marcus.id, personaName: marcus.name, personaTitle: marcus.title, avatarSymbol: marcus.avatarSymbol, accentHex: marcus.accentHex, provider: marcus.provider, modelLabel: marcus.modelID, stance: .opening, spokenTake: "Marcus R1.", thoughtProcess: "")),
+                .turn(DebateTurn(roundNumber: 1, roundLabel: "Round 1", personaID: sable.id, personaName: sable.name, personaTitle: sable.title, avatarSymbol: sable.avatarSymbol, accentHex: sable.accentHex, provider: sable.provider, modelLabel: sable.modelID, stance: .opening, spokenTake: "Sable R1.", thoughtProcess: "")),
+                .roundBanner(RoundBanner(roundNumber: 2, title: "Round 2 · Live Council Cross-Examination", subtitle: "Cross-exam")),
+                .turn(DebateTurn(roundNumber: 2, roundLabel: "Round 2", personaID: sable.id, personaName: sable.name, personaTitle: sable.title, avatarSymbol: sable.avatarSymbol, accentHex: sable.accentHex, provider: sable.provider, modelLabel: sable.modelID, stance: .challenging, spokenTake: "Sable R2.", thoughtProcess: "")),
+                .systemNote(UUID(), "Simulated transient network drop")
+            ]
+        )
+
+        let orchestrator = DebateOrchestrator(runner: runner)
+        let resumed = try await orchestrator.resumeInterruptedDebate(
+            into: interrupted,
+            moderator: vera,
+            debaters: debaters,
+            allPersonas: personas
+        ) { _ in }
+
+        XCTAssertEqual(resumed.stage, .completed)
+        XCTAssertEqual(round1Calls.withLock { $0 }, 0, "Resume must NOT restart Round 1 when Round 1 turns already exist")
+        XCTAssertEqual(round2PersonasCalled.withLock { $0 }, ["Marcus"], "Resume must skip Sable (already spoke in Round 2) and run only Marcus")
+
+        let r1Banners = resumed.entries.filter {
+            if case .roundBanner(let b) = $0 { return b.roundNumber == 1 }
+            return false
+        }
+        let r2Banners = resumed.entries.filter {
+            if case .roundBanner(let b) = $0 { return b.roundNumber == 2 }
+            return false
+        }
+        XCTAssertEqual(r1Banners.count, 1, "Must not duplicate Round 1 banner")
+        XCTAssertEqual(r2Banners.count, 1, "Must not duplicate Round 2 banner")
     }
 }

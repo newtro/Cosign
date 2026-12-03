@@ -68,8 +68,61 @@ struct CouncilStageHeader: View {
 
                 Spacer(minLength: 12)
 
-                // Workspace / Build Folder Selector, Lineup Switcher & Studio Controls
+                // View Switcher (Conversation vs In-App Presented Report), Workspace Selector, Lineup & Studio Controls
                 HStack(spacing: 8) {
+                    if let presentation = model.effectivePresentation(for: session) {
+                        let fileBadge = presentation.deliverables.isEmpty ? "" : " (\(presentation.deliverables.count))"
+                        HStack(spacing: 3) {
+                            Button {
+                                model.setCanvasViewMode(.conversation)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("Timeline")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(model.activeCanvasViewMode == .conversation ? Color(hex: "#090B10") : StudioTheme.inkSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(model.activeCanvasViewMode == .conversation ? StudioTheme.brassBright : Color.clear)
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                model.openReportStudio(initialTab: model.activeReportTab)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.richtext.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("Report\(fileBadge)")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(model.activeCanvasViewMode == .report ? Color(hex: "#090B10") : StudioTheme.emerald)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(model.activeCanvasViewMode == .report ? StudioTheme.emerald : Color.clear)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(3)
+                        .fixedSize()
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.05))
+                                .overlay(Capsule().strokeBorder(StudioTheme.emerald.opacity(0.36), lineWidth: 1))
+                        )
+                        .help("Switch between the live council conversation timeline and the formatted in-app Summary, Full Report & Deliverable Files")
+                    }
+
                     let wsPath = session.workspacePath ?? WorkspaceResolver.defaultWorkspacePath()
                     let wsName = URL(fileURLWithPath: wsPath).lastPathComponent
                     let needsBuildFolder = session.activeMode == .build
@@ -131,6 +184,7 @@ struct CouncilStageHeader: View {
                         tint: session.isCoordinatorLed ? StudioTheme.emerald : StudioTheme.brass,
                         active: model.showingLineupPopover || session.isCoordinatorLed
                     ))
+                    .fixedSize()
                     .disabled(session.stage.isBusy)
                     .popover(isPresented: $model.showingLineupPopover, arrowEdge: .bottom) {
                         LineupQuickPopover(model: model, session: session)
@@ -143,18 +197,22 @@ struct CouncilStageHeader: View {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.system(size: 11))
                             Text("Persona Studio")
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(StudioPillButtonStyle(tint: StudioTheme.sky))
+                    .fixedSize()
                 }
             }
 
-            // Seated Council Medallions Strip (Expands fluidly across wide monitors; scrolls cleanly on narrow splits)
-            ViewThatFits(in: .horizontal) {
-                seatsStrip(moderator: moderator, debaters: debaters, expandToFill: true)
+            if model.activeCanvasViewMode == .conversation {
+                // Seated Council Medallions Strip (Expands fluidly across wide monitors; scrolls cleanly on narrow splits)
+                ViewThatFits(in: .horizontal) {
+                    seatsStrip(moderator: moderator, debaters: debaters, expandToFill: true)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    seatsStrip(moderator: moderator, debaters: debaters, expandToFill: false)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        seatsStrip(moderator: moderator, debaters: debaters, expandToFill: false)
+                    }
                 }
             }
         }
