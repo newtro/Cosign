@@ -6,6 +6,7 @@
 # Uses Xcode's signed-in Apple ID for Developer ID notarization and the Sparkle Ed25519 key in
 # macOS Keychain — zero credentials or private keys are stored in the repository.
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 
 VERSION="${1:?usage: Tools/release.sh <version> [--draft] [--skip-tests] [--install]}"
 shift
@@ -24,8 +25,10 @@ ROOT="${0:A:h:h}"
 cd "$ROOT"
 REPO=newtro/Cosign
 TEAM=232A77467G
-SPARKLE_BIN="$ROOT/build/SourcePackages/artifacts/sparkle/Sparkle/bin"
-OUT="$ROOT/build/release/$VERSION"
+DERIVED="$ROOT/build.noindex"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+SPARKLE_BIN="$DERIVED/SourcePackages/artifacts/sparkle/Sparkle/bin"
+OUT="$DERIVED/release/$VERSION"
 TAG="v$VERSION"
 
 step() { print -P "%B==> $1%b" }
@@ -50,11 +53,12 @@ BUILD_NUMBER="$(git rev-list --count HEAD)"
 
 # 2. Archive
 step "Archiving $VERSION ($BUILD_NUMBER)"
+mkdir -p "$DERIVED" && touch "$DERIVED/.metadata_never_index"
 rm -rf "$OUT"; mkdir -p "$OUT"
 xcodegen generate -q
 xcodebuild -project Cosign.xcodeproj -scheme Cosign -configuration Release \
-  -derivedDataPath build -archivePath "$OUT/Cosign.xcarchive" \
-  MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+  -derivedDataPath "$DERIVED" -archivePath "$OUT/Cosign.xcarchive" \
+  MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" LS_REGISTER_PRODUCT=NO \
   archive >"$OUT/archive.log" 2>&1 || { tail -20 "$OUT/archive.log"; exit 1; }
 
 # 3. Export for Developer ID and upload to Apple notary service
@@ -126,6 +130,14 @@ if (( INSTALL_LOCAL )); then
   rm -rf "$INSTALLED"
   mv "${INSTALLED}.installing" "$INSTALLED"
   touch "$INSTALLED"
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALLED"
+  "$LSREGISTER" -f "$INSTALLED"
+fi
+find "$DERIVED" "$ROOT/build" -name '*.app' -exec "$LSREGISTER" -u '{}' \; 2>/dev/null || true
+rm -rf "$OUT/dmg" "$OUT/notarized" "$OUT/upload" "$OUT/Cosign.xcarchive" \
+  "$DERIVED/Build/Products/Release/Cosign.app" "$DERIVED/Build/Products/Debug/Cosign.app"
+"$LSREGISTER" -gc 2>/dev/null || true
+if [[ -d "/Applications/Cosign.app" ]]; then
+  "$LSREGISTER" -f "/Applications/Cosign.app"
+  mdimport "/Applications/Cosign.app" 2>/dev/null || true
 fi
 step "Released Cosign $VERSION ($BUILD_NUMBER)$( (( DRAFT )) && echo ' as a draft; appcast.xml not published' )"

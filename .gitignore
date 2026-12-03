@@ -1,5 +1,6 @@
 # Build artifacts & Xcode generated files
 build/
+build.noindex/
 .build/
 .swiftpm/
 *.xcodeproj
